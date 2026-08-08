@@ -1,6 +1,6 @@
 # Sunset-Speaks
 
-Sunset-Speaks is a class-management system for an online ESL tutoring service. The repository contains the application source, a Cloudflare Worker API, a React frontend, and an optional Android WebView wrapper.
+Sunset-Speaks is a class-management system for an online English as a Second Language (ESL) tutoring service. This repository contains the Cloudflare Worker API, React frontend, and an optional Android WebView wrapper.
 
 ## Features
 
@@ -23,24 +23,43 @@ Sunset-Speaks is a class-management system for an online ESL tutoring service. T
 - `android/` — optional Android wrapper
 - `schema.sql` — data-free SQLite/D1 schema for development or provisioning
 - `tests/` — Node test files for selected policy and identity helpers
-- `wrangler.jsonc` and `wrangler.cn.jsonc` — Worker/API and frontend deployment configuration
+- `wrangler.jsonc` — Worker API and Cloudflare resource bindings
+- `wrangler.cn.jsonc` — frontend static-asset deployment configuration
 
 ## Local setup
 
-Install Node.js and npm, then install the frontend dependencies:
+### Prerequisites
+
+- Node.js and npm
+- Wrangler access to the required Cloudflare resources for deployment
+
+Install the frontend dependencies:
 
 ```powershell
 cd frontend
 npm ci
 ```
 
-Build the frontend from `frontend/`:
+Start the Worker API from the repository root:
+
+```powershell
+npx wrangler dev
+```
+
+In a separate terminal, start the React development server:
+
+```powershell
+cd frontend
+npm run dev
+```
+
+Build the frontend from `frontend/` when needed:
 
 ```powershell
 npm run build
 ```
 
-The build output is written to `pages-dist/` (ignored by Git). For local API development, run Wrangler from the repository root and configure the local D1/R2/Durable Object bindings required by `wrangler.jsonc`.
+The build output is written to `pages-dist/` (ignored by Git). Local Worker development uses the D1, R2, and Durable Object bindings declared in `wrangler.jsonc`.
 
 Run the repository tests from the root:
 
@@ -48,7 +67,7 @@ Run the repository tests from the root:
 node --test tests/*.test.mjs
 ```
 
-The Android wrapper can be opened and run from Android Studio using the `android/` module.
+The optional Android wrapper can be opened and run from Android Studio using the `android/` module.
 
 ## Configuration and deployment
 
@@ -68,4 +87,3 @@ Review the Cloudflare resource names and bindings for your environment before de
 ## Data and privacy
 
 This public source repository intentionally contains no real student, teacher, account, report, session, or database-backup data. Use synthetic local data for development and keep production exports in a secured, access-controlled system.
-
