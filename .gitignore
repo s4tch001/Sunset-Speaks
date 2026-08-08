@@ -1,0 +1,54 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build output and bundles
+dist/
+**/dist/
+pages-dist/
+**/pages-dist/
+
+# Cloudflare Wrangler local cache/state
+.wrangler/
+**/.wrangler/
+
+# Environment files and credentials
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+
+# Database exports, local databases, and generated backups
+*.sql
+!schema.sql
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+**/d1-local-backup-*/
+**/*-backup-*.sql
+
+# Android build artifacts and machine-specific SDK path
+android/build/
+android/app/build/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+*.apk
+
+# OS/editor/local artifacts
+.DS_Store
+Thumbs.db
+*.log
+window_dump.xml
+screen*.png
+.claude/settings.local.json
+.agents/
+.vscode/
+.idea/
