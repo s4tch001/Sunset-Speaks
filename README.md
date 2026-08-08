@@ -1,6 +1,6 @@
-# SS-OTS / EduConnect
+# Sunset-Speaks
 
-SS-OTS (Sunset-Speaks / EduConnect) is a class-management system for an online ESL tutoring service. The repository contains the application source, a Cloudflare Worker API, a React frontend, and an optional Android WebView wrapper.
+Sunset-Speaks is a class-management system for an online ESL tutoring service. The repository contains the application source, a Cloudflare Worker API, a React frontend, and an optional Android WebView wrapper.
 
 ## Features
 
