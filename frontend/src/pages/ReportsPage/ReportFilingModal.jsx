@@ -64,8 +64,8 @@ export default function ReportFilingModal({ open, onClose, session }) {
   const [aiPreviewOpen, setAiPreviewOpen] = useState(false);
   const [aiPreview, setAiPreview] = useState('');
   const [aiUsage, setAiUsage] = useState({
-    remaining: 20,
-    limit: 20,
+    remaining: 10,
+    limit: 10,
     window_minutes: 1440,
     period: 'day',
     resets_at: '',

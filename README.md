@@ -85,9 +85,9 @@ Google Drive export support optionally reads the Worker variable `GOOGLE_DRIVE_C
 
 ### AI class-report composer
 
-The AI Composer runs through the authenticated Worker API and Cloudflare Workers AI. It uses `@cf/meta/llama-3.1-8b-instruct-awq`, configured by the `AI` binding in `wrangler.jsonc`; it does not need a separate model-provider API key. Teachers can enter notes in Tagalog, Taglish, or English, review and edit the generated English draft, then add it to the report.
+The AI Composer runs through the authenticated Worker API and Cloudflare Workers AI. It uses `@cf/meta/llama-3.1-8b-instruct-fp8`, configured by the `AI` binding in `wrangler.jsonc`; it does not need a separate model-provider API key. Teachers can enter notes in Tagalog, Taglish, or English, review and edit the generated English draft, then add it to the report.
 
-Each account can generate up to 20 drafts per day. The Worker enforces this limit in D1, and the report form shows the remaining generations. The quota resets at 00:00 UTC (08:00 Philippine time). The `ai_rate_limits` table is created automatically when the AI usage endpoint is first used; its definition is also included in `schema.sql` for local database setup.
+Each account can generate up to 10 drafts per day. The Worker enforces this limit in D1, allows one attempt every five seconds, and restores the generation count if Workers AI fails to return a report. The report form shows the remaining generations. The quota resets at 00:00 UTC (08:00 Philippine time). The `ai_rate_limits` table is created automatically when the AI usage endpoint is first used; its definition is also included in `schema.sql` for local database setup.
 
 ### Deploy
 

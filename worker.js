@@ -1,5 +1,5 @@
 // EduConnect Worker — worker.educonnect.workers.dev
-// Bindings required: DB (D1: educonnect2-db), BUCKET (R2: educonnect-files)
+// Bindings required: DB (D1: educonnect2-db), BUCKET (R2: educonnect-files), AI (Workers AI)
 
 import {
   PERMISSION_KEYS,
@@ -1070,11 +1070,14 @@ const LOGIN_MAX_FAILED = 5;
 const SESSION_DURATION_MS = 12 * 60 * 60 * 1000;
 const REMEMBER_SESSION_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
 const LOGIN_PRUNE_MS = 3 * 24 * 60 * 60 * 1000;
-const AI_COMPOSE_MAX_REQUESTS_PER_WINDOW = 20;
+const AI_COMPOSE_MAX_REQUESTS_PER_WINDOW = 10;
 const AI_COMPOSE_WINDOW_MINUTES = 24 * 60;
+const AI_COMPOSE_MIN_INTERVAL_MS = 5 * 1000;
+// Start fresh after the retired AWQ model consumed daily counts on failed calls.
+const AI_COMPOSE_QUOTA_VERSION = "v2";
 const AI_COMPOSE_MAX_NOTES_LENGTH = 8000;
 const AI_COMPOSE_MAX_REPORT_LENGTH = 8000;
-const AI_COMPOSE_MODEL = "@cf/meta/llama-3.1-8b-instruct-awq";
+const AI_COMPOSE_MODEL = "@cf/meta/llama-3.1-8b-instruct-fp8";
 const BACKUP_TIMEZONE_OFFSET_MS = 8 * 60 * 60 * 1000;
 const BACKUP_PAGE_SIZE = 500;
 const RESTORE_BATCH_SIZE = 100;
@@ -1892,7 +1895,7 @@ function getAiComposeWindow(auth, now = new Date()) {
   const windowMs = AI_COMPOSE_WINDOW_MINUTES * 60 * 1000;
   const windowStartMs = Math.floor(now.getTime() / windowMs) * windowMs;
   return {
-    rateKey: `${auth.role}:${auth.id}:${new Date(windowStartMs).toISOString()}`,
+    rateKey: `${AI_COMPOSE_QUOTA_VERSION}:${auth.role}:${auth.id}:${new Date(windowStartMs).toISOString()}`,
     resetAt: new Date(windowStartMs + windowMs).toISOString(),
   };
 }
@@ -1923,13 +1926,24 @@ async function consumeAiComposeQuota(env, auth) {
   const now = new Date();
   const { rateKey, resetAt } = getAiComposeWindow(auth, now);
   const updatedAt = now.toISOString();
-  await env.DB.prepare(
-    "INSERT OR IGNORE INTO ai_rate_limits (rate_key, request_count, updated_at) VALUES (?,0,?)",
-  ).bind(rateKey, updatedAt).run();
+  const cooldownCutoff = new Date(now.getTime() - AI_COMPOSE_MIN_INTERVAL_MS).toISOString();
   const row = await env.DB.prepare(
-    "UPDATE ai_rate_limits SET request_count=request_count+1, updated_at=? WHERE rate_key=? RETURNING request_count",
-  ).bind(updatedAt, rateKey).first();
-  const count = Number(row?.request_count) || 0;
+    "INSERT INTO ai_rate_limits (rate_key, request_count, updated_at) VALUES (?,1,?) " +
+    "ON CONFLICT(rate_key) DO UPDATE SET request_count=ai_rate_limits.request_count+1, updated_at=excluded.updated_at " +
+    "WHERE ai_rate_limits.request_count<? AND ai_rate_limits.updated_at<=? RETURNING request_count",
+  ).bind(rateKey, updatedAt, AI_COMPOSE_MAX_REQUESTS_PER_WINDOW, cooldownCutoff).first();
+  if (!row) {
+    const existing = await env.DB.prepare(
+      "SELECT request_count FROM ai_rate_limits WHERE rate_key=?",
+    ).bind(rateKey).first();
+    const count = Number(existing?.request_count) || 0;
+    return {
+      allowed: false,
+      reason: count >= AI_COMPOSE_MAX_REQUESTS_PER_WINDOW ? "daily_limit" : "cooldown",
+      usage: buildAiUsage(count, resetAt),
+    };
+  }
+  const count = Number(row.request_count);
 
   // Keep this operational table small without adding it to backups.
   if (count === 1) {
@@ -1939,11 +1953,24 @@ async function consumeAiComposeQuota(env, auth) {
       .run()
       .catch(() => {});
   }
-  const usage = buildAiUsage(count, resetAt);
   return {
-    allowed: count <= AI_COMPOSE_MAX_REQUESTS_PER_WINDOW,
-    ...usage,
+    allowed: true,
+    rateKey,
+    resetAt,
+    usage: buildAiUsage(count, resetAt),
   };
+}
+
+async function refundAiComposeQuota(env, quota) {
+  try {
+    const row = await env.DB.prepare(
+      "UPDATE ai_rate_limits SET request_count=MAX(0,request_count-1) WHERE rate_key=? RETURNING request_count",
+    ).bind(quota.rateKey).first();
+    return buildAiUsage(row?.request_count, quota.resetAt);
+  } catch (e) {
+    console.error("AI Composer quota refund failed", e?.message || String(e));
+    return quota.usage;
+  }
 }
 
 function normalizeAiContext(value, maxLength) {
@@ -2731,8 +2758,10 @@ export default {
       const quota = await consumeAiComposeQuota(env, auth);
       if (!quota.allowed) {
         return json({
-          error: `AI Composer limit reached. Each account can generate ${AI_COMPOSE_MAX_REQUESTS_PER_WINDOW} reports per day.`,
-          usage: quota,
+          error: quota.reason === "cooldown"
+            ? "Please wait a few seconds before generating another report."
+            : `AI Composer limit reached. Each account can generate ${AI_COMPOSE_MAX_REQUESTS_PER_WINDOW} reports per day.`,
+          usage: quota.usage,
         }, 429);
       }
 
@@ -2771,17 +2800,27 @@ export default {
         const generated = normalizeAiReportOutput(result?.response);
         const report = restoreAiReportIdentityTokens(generated, scheduleContext);
         if (!report) {
+          const usage = await refundAiComposeQuota(env, quota);
           return json({
             error: "AI Composer did not return a report. Please try again.",
-            usage: quota,
+            usage,
           }, 502);
         }
-        return json({ report, usage: quota });
+        return json({ report, usage: quota.usage });
       } catch (e) {
         console.error("AI report composition failed", e?.message || String(e));
+        const usage = await refundAiComposeQuota(env, quota);
+        const details = `${e?.code || ""} ${e?.message || ""}`;
+        const error = /\b(?:5007|3042)\b|no such model|invalid model|deprecated/i.test(details)
+          ? "AI Composer model is unavailable. Please contact your administrator."
+          : /\b3036\b|daily free allocation/i.test(details)
+            ? "Cloudflare Workers AI daily quota has been reached. Please try again after 8:00 AM."
+            : /\b3040\b|capacity temporarily exceeded/i.test(details)
+              ? "Cloudflare Workers AI is busy. Please try again shortly."
+              : "AI Composer is temporarily unavailable. Please try again.";
         return json({
-          error: "AI Composer is temporarily unavailable. Please try again.",
-          usage: quota,
+          error,
+          usage,
         }, 502);
       }
     }
