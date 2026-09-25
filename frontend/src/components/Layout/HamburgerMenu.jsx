@@ -3,16 +3,15 @@ import { useAuth } from '../../context/AuthContext.jsx';
 import { useToast } from '../../context/ToastProvider.jsx';
 import { useConfirm } from '../../context/ConfirmProvider.jsx';
 import { apiFetch } from '../../lib/apiClient.js';
-import ThemeToggle from './ThemeToggle.jsx';
+import { useTheme } from '../../context/ThemeProvider.jsx';
 import DataBackupModal from './DataBackupModal.jsx';
 import LogsModal from './LogsModal.jsx';
 import { isNotifSoundEnabled, setNotifSoundEnabled, playNotifSound } from '../../lib/notifSound.js';
 
-// Mobile slide-out panel. User info + theme + (master-only) backup/download/
-// restore + sign out. Ports backupDatabase/downloadDatabaseBackup/
-// restoreDatabaseFromFile + handleRestoreDataFile from the v15 SPA.
+// Account drawer: existing preferences and permission-gated tools.
 export default function HamburgerMenu({ open, onClose }) {
   const { user, logout, canBackupDatabase, canManageDatabase, myPerm } = useAuth();
+  const { theme, toggleTheme } = useTheme();
   const toast = useToast();
   const confirm = useConfirm();
   const fileRef = useRef(null);
@@ -35,6 +34,9 @@ export default function HamburgerMenu({ open, onClose }) {
   const showBackup = canBackupDatabase();
   const showManage = canManageDatabase();
   const showLogs = user.role === 'admin' && myPerm('view_logs');
+  const isDark = theme === 'dark';
+  const roleLabel = user.role === 'admin' ? 'Administrator' : 'Teacher';
+  const hasTools = showBackup || showManage || showLogs;
 
   const handleRestoreFile = async (input) => {
     const files = Array.from(input.files || []);
@@ -65,6 +67,8 @@ export default function HamburgerMenu({ open, onClose }) {
     }
   };
 
+  const chevron = <i className="fa-solid fa-chevron-right ham-row-chevron" aria-hidden="true"></i>;
+
   return (
     <div
       className={'hamburger-menu' + (open ? ' open' : '')}
@@ -72,65 +76,85 @@ export default function HamburgerMenu({ open, onClose }) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="hamburger-panel">
-        <div className="hamburger-user">
-          <div className="user-avatar" style={{ background: avatarBg }}>
+      <div className="ham-panel" role="dialog" aria-modal="true" aria-label="Account menu">
+        <div className="ham-header">
+          <div className="ham-avatar" style={{ background: avatarBg }}>
             {initial}
           </div>
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 14 }}>{user.fullname}</div>
-            <div style={{ fontSize: 12, color: 'var(--text3)' }}>
-              {user.role === 'admin' ? 'Administrator' : 'Teacher'}
-            </div>
+          <div className="ham-id">
+            <div className="ham-name">{user.fullname}</div>
+            {user.username && <div className="ham-username">{user.username}</div>}
+            <span className="ham-role">{roleLabel}</span>
           </div>
+          <button className="ham-close" onClick={onClose} aria-label="Close">
+            <i className="fa-solid fa-xmark" aria-hidden="true"></i>
+          </button>
         </div>
-        <ThemeToggle
-          className="theme-btn"
-          style={{ display: 'flex', width: '30%', justifyContent: 'center' }}
-          onAfterToggle={onClose}
-        />
 
-        <button
-          className="btn btn-secondary"
-          onClick={toggleSound}
-          style={{ display: 'flex', width: '30%', justifyContent: 'center', gap: 8 }}
-          aria-pressed={soundOn}
-        >
-          <i
-            className={'fa-solid ' + (soundOn ? 'fa-volume-high' : 'fa-volume-xmark')}
-            aria-hidden="true"
-          ></i>
-          {soundOn ? 'Notif Sound: On' : 'Notif Sound: Off'}
-        </button>
+        <div className="ham-scroll">
+          {/* Preferences */}
+          <div className="ham-section">
+            <div className="ham-section-label">Preferences</div>
+            <button className="ham-row" onClick={() => { toggleTheme(); onClose(); }}>
+              <span className="ham-row-icon">
+                <i className={'fa-solid ' + (isDark ? 'fa-sun' : 'fa-moon')} aria-hidden="true"></i>
+              </span>
+              <span className="ham-row-label">Theme</span>
+              <span className="ham-row-state">{isDark ? "Dark" : "Light"}</span>
+            </button>
+            <button className="ham-row" onClick={toggleSound} aria-pressed={soundOn}>
+              <span className="ham-row-icon">
+                <i className={'fa-solid ' + (soundOn ? 'fa-volume-high' : 'fa-volume-xmark')} aria-hidden="true"></i>
+              </span>
+              <span className="ham-row-label">Notification Sound</span>
+              <span className="ham-row-state">{soundOn ? "On" : "Off"}</span>
+            </button>
+          </div>
 
-        {showBackup && (
-          <button
-            className="btn btn-secondary hamburger-backup-btn"
-            onClick={() => setBackup('cloud')}
-            style={{ display: 'flex', width: '30%', justifyContent: 'center' }}
-          >
-            Backup Data to Cloud
-          </button>
-        )}
-        {showManage && (
-          <button
-            className="btn btn-secondary hamburger-backup-btn"
-            onClick={() => setBackup('download')}
-            style={{ display: 'flex', width: '30%', justifyContent: 'center' }}
-          >
-            Download Data
-          </button>
-        )}
-        {showManage && (
-          <button
-            className="btn btn-secondary hamburger-backup-btn"
-            onClick={() => fileRef.current?.click()}
-            disabled={restoring}
-            style={{ display: 'flex', width: '30%', justifyContent: 'center' }}
-          >
-            {restoring ? <><span className="spinner"></span> Restoring...</> : 'Restore Data'}
-          </button>
-        )}
+          {/* Master / admin tools */}
+          {hasTools && (
+            <div className="ham-section">
+              <div className="ham-section-label">Tools</div>
+              {showBackup && (
+                <button className="ham-row" onClick={() => setBackup('cloud')}>
+                  <span className="ham-row-icon">
+                    <i className="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i>
+                  </span>
+                  <span className="ham-row-label">Backup Data to Cloud</span>
+                  {chevron}
+                </button>
+              )}
+              {showManage && (
+                <button className="ham-row" onClick={() => setBackup('download')}>
+                  <span className="ham-row-icon">
+                    <i className="fa-solid fa-download" aria-hidden="true"></i>
+                  </span>
+                  <span className="ham-row-label">Download Data</span>
+                  {chevron}
+                </button>
+              )}
+              {showManage && (
+                <button className="ham-row" onClick={() => fileRef.current?.click()} disabled={restoring}>
+                  <span className="ham-row-icon">
+                    <i className="fa-solid fa-rotate-left" aria-hidden="true"></i>
+                  </span>
+                  <span className="ham-row-label">{restoring ? "Restoring..." : "Restore Data"}</span>
+                  {restoring ? <span className="spinner"></span> : chevron}
+                </button>
+              )}
+              {showLogs && (
+                <button className="ham-row" onClick={() => setLogsOpen(true)}>
+                  <span className="ham-row-icon">
+                    <i className="fa-solid fa-clock-rotate-left" aria-hidden="true"></i>
+                  </span>
+                  <span className="ham-row-label">View Activity Logs</span>
+                  {chevron}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
         {showManage && (
           <input
             ref={fileRef}
@@ -142,26 +166,18 @@ export default function HamburgerMenu({ open, onClose }) {
           />
         )}
 
-        {showLogs && (
+        <div className="ham-footer">
           <button
-            className="btn btn-secondary hamburger-backup-btn"
-            onClick={() => setLogsOpen(true)}
-            style={{ display: 'flex', width: '30%', justifyContent: 'center', gap: 8 }}
+            className="ham-signout"
+            onClick={() => {
+              onClose();
+              logout();
+            }}
           >
-            <i className="fa-solid fa-clock-rotate-left" aria-hidden="true"></i> View Activity Logs
+            <i className="fa-solid fa-arrow-right-from-bracket" aria-hidden="true"></i>
+            Sign Out
           </button>
-        )}
-
-        <button
-          className="btn btn-secondary"
-          onClick={() => {
-            onClose();
-            logout();
-          }}
-          style={{ display: 'flex', width: '30%', justifyContent: 'center' }}
-        >
-          Sign Out
-        </button>
+        </div>
       </div>
 
       <DataBackupModal open={!!backup} mode={backup || 'download'} onClose={() => setBackup(null)} />

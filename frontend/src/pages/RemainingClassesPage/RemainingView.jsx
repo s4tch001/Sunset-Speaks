@@ -116,8 +116,10 @@ export default function RemainingView() {
               <span className="rbc-avatar">{(e.s.name || '?').charAt(0).toUpperCase()}</span>
               <span className="rbc-main">
                 <span className="rbc-name">{e.s.name}</span>
-                <span className={'bal-badge ' + e.badgeClass}>{e.badgeText}</span>
-                {e.inactive && <span className="bal-badge badge-empty">{e.inactive}</span>}
+                <span className="rbc-badges">
+                  <span className={'bal-badge ' + e.badgeClass}>{e.badgeText}</span>
+                  {e.inactive && <span className="bal-badge badge-empty">{e.inactive}</span>}
+                </span>
               </span>
               <span className="rbc-count">
                 {e.label}

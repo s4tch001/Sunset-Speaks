@@ -1,4 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useParams, useNavigate } from '../../lib/router.jsx';
+import StudentsPage from '../StudentsPage/StudentsPage.jsx';
 import { apiFetch } from '../../lib/apiClient.js';
 import { onRealtime } from '../../lib/realtime.js';
 import { useToast } from '../../context/ToastProvider.jsx';
@@ -39,7 +41,12 @@ export default function AccountsPage() {
 
   const [teachers, setTeachers] = useState([]);
   const [admins, setAdmins] = useState([]);
-  const [tab, setTab] = useState('teachers');
+  const params = useParams();
+  const navigate = useNavigate();
+  const tabId = params['*'];
+  const tab = ['admins', 'teachers', 'students'].includes(tabId) ? tabId : 'admins';
+  const setTab = (next) => navigate('/accounts/' + next, { replace: true });
+  const [studentsAddTick, setStudentsAddTick] = useState(0);
   const [teacherQuery, setTeacherQuery] = useState('');
   const [adminQuery, setAdminQuery] = useState('');
   const [teacherModal, setTeacherModal] = useState({ open: false, editing: null });
@@ -293,12 +300,12 @@ export default function AccountsPage() {
               <span style={{ fontWeight: 600, wordBreak: 'break-word' }}>{t.fullname}</span>
             </div>
           </td>
-          <td className="account-username-cell">
+          <td className="account-username-cell" data-label="Username">
             <code className="account-username-code" style={codeStyle}>
               {t.username}
             </code>
           </td>
-          <td>
+          <td data-label="Status">
             <StatusBadge account={t} />
           </td>
           <td className="account-actions-cell">
@@ -333,12 +340,12 @@ export default function AccountsPage() {
           <td className="account-name-cell">
             <span style={{ fontWeight: 600, wordBreak: 'break-word' }}>{a.fullname}</span>
           </td>
-          <td className="account-username-cell">
+          <td className="account-username-cell" data-label="Username">
             <code className="account-username-code" style={codeStyle}>
               {a.username}
             </code>
           </td>
-          <td>
+          <td data-label="Status">
             <StatusBadge account={a} />
           </td>
           <td className="account-actions-cell">
@@ -369,36 +376,36 @@ export default function AccountsPage() {
       <div className="page-header">
         <div>
           <div className="page-title">Accounts</div>
-          <div className="page-sub">Manage teacher and admin accounts</div>
+          <div className="page-sub">Manage admin, teacher, and student records</div>
         </div>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <button
-            className="btn btn-secondary btn-sm"
-            onClick={() => setAdminModal({ open: true, editing: null })}
-          >
-            + Add Admin
-          </button>
-          <button
             className="btn btn-primary"
-            onClick={() => setTeacherModal({ open: true, editing: null })}
+            onClick={() => {
+              if (tab === 'admins') setAdminModal({ open: true, editing: null });
+              else if (tab === 'teachers') setTeacherModal({ open: true, editing: null });
+              else setStudentsAddTick((n) => n + 1);
+            }}
           >
-            + Add Teacher
+            + Add {tab === 'admins' ? 'Admin' : tab === 'teachers' ? 'Teacher' : 'Student'}
           </button>
         </div>
       </div>
       <div className="tab-bar">
-        <button
-          className={'tab-btn' + (tab === 'teachers' ? ' active' : '')}
-          onClick={() => setTab('teachers')}
-        >
-          Teachers
-        </button>
-        <button
-          className={'tab-btn' + (tab === 'admins' ? ' active' : '')}
-          onClick={() => setTab('admins')}
-        >
-          Admins
-        </button>
+        {[
+          ['admins', 'fa-user-shield', 'Admins'],
+          ['teachers', 'fa-chalkboard-user', 'Teachers'],
+          ['students', 'fa-user-graduate', 'Students'],
+        ].map(([id, icon, label]) => (
+          <button
+            key={id}
+            className={'tab-btn' + (tab === id ? ' active' : '')}
+            onClick={() => setTab(id)}
+          >
+            <i className={'fa-solid ' + icon} aria-hidden="true"></i>
+            <span className="tab-label">{label}</span>
+          </button>
+        ))}
       </div>
 
       <div className={'tab-pane' + (tab === 'teachers' ? ' active' : '')} id="tab-teachers">
@@ -415,7 +422,7 @@ export default function AccountsPage() {
         </div>
         <div className="card">
           <div className="table-wrap">
-            <table className="accounts-table">
+            <table className="accounts-table stack-cards">
               <colgroup>
                 <col className="account-col-name" />
                 <col className="account-col-username" />
@@ -450,7 +457,7 @@ export default function AccountsPage() {
         </div>
         <div className="card">
           <div className="table-wrap">
-            <table className="accounts-table">
+            <table className="accounts-table stack-cards">
               <colgroup>
                 <col className="account-col-name" />
                 <col className="account-col-username" />
@@ -469,6 +476,10 @@ export default function AccountsPage() {
             </table>
           </div>
         </div>
+      </div>
+
+      <div className={'tab-pane' + (tab === 'students' ? ' active' : '')} id="tab-students">
+        {tab === 'students' && <StudentsPage embedded openAddSignal={studentsAddTick} />}
       </div>
 
       <TeacherModal

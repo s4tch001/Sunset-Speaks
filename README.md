@@ -6,6 +6,7 @@ Sunset-Speaks is a class-management system for an online English as a Second Lan
 
 - Account and role-based access for administrators and teachers
 - Student, schedule, class-usage, receipt, report, and lesson-tracker workflows
+- AI Composer that turns Tagalog, Taglish, or rough English lesson notes into an editable English class-report draft
 - Cloudflare D1 data access, R2 file uploads, and Durable Object notifications
 - React single-page frontend with exports and optional Google Drive integration
 - Optional Android wrapper in `android/`
@@ -23,8 +24,7 @@ Sunset-Speaks is a class-management system for an online English as a Second Lan
 - `android/` — optional Android wrapper
 - `schema.sql` — data-free SQLite/D1 schema for development or provisioning
 - `tests/` — Node test files for selected policy and identity helpers
-- `wrangler.jsonc` — Worker API and Cloudflare resource bindings
-- `wrangler.cn.jsonc` — frontend static-asset deployment configuration
+- `wrangler.jsonc` and `wrangler.cn.jsonc` — local Cloudflare deployment configuration; excluded from this repository because they are environment-specific
 
 ## Local setup
 
@@ -40,7 +40,15 @@ cd frontend
 npm ci
 ```
 
-Start the Worker API from the repository root:
+On the first local run, initialize the local D1 schema from the repository root
+(repeat this after clearing Wrangler's local state):
+
+```powershell
+npx wrangler d1 execute educonnect2-db --local --file schema.sql
+```
+
+The schema contains table definitions only; it does not seed accounts or
+application data. Then start the Worker API from the repository root:
 
 ```powershell
 npx wrangler dev
@@ -71,18 +79,31 @@ The optional Android wrapper can be opened and run from Android Studio using the
 
 ## Configuration and deployment
 
-The Wrangler files define the Cloudflare resource bindings used by the Worker. Configure the corresponding Cloudflare account resources and deployment credentials outside the repository. Do not commit `.env` files, Wrangler local state, database exports, credentials, or generated build artifacts.
+The local `wrangler.jsonc` and `wrangler.cn.jsonc` files define the Cloudflare resource bindings used by the Worker and frontend. They are excluded from this repository, so create or restore the configuration for your Cloudflare account before running the Wrangler commands below. Set the Worker's AI binding to `AI` (`"ai": { "binding": "AI" }`). Keep account-specific configuration, credentials, `.env` files, Wrangler local state, database exports, and generated build artifacts out of Git.
 
 Google Drive export support optionally reads the Worker variable `GOOGLE_DRIVE_CLIENT_ID`; set it in the deployment environment if that integration is enabled. The repository does not contain production credentials or application data.
 
-Deploy the API Worker with the primary Wrangler configuration and the frontend with the frontend configuration after building:
+### AI class-report composer
+
+The AI Composer runs through the authenticated Worker API and Cloudflare Workers AI. It uses `@cf/meta/llama-3.1-8b-instruct-awq`, configured by the `AI` binding in `wrangler.jsonc`; it does not need a separate model-provider API key. Teachers can enter notes in Tagalog, Taglish, or English, review and edit the generated English draft, then add it to the report.
+
+Each account can generate up to 20 drafts per day. The Worker enforces this limit in D1, and the report form shows the remaining generations. The quota resets at 00:00 UTC (08:00 Philippine time). The `ai_rate_limits` table is created automatically when the AI usage endpoint is first used; its definition is also included in `schema.sql` for local database setup.
+
+### Deploy
+
+If the local `tool.ps1` helper is available, run it from the repository root and choose **4. Deploy remote**, then **3. Both**. It builds the frontend, deploys the Worker API first, and deploys the frontend only if the Worker deployment succeeds. The helper is also excluded from this repository.
+
+You can also deploy manually. Build the frontend first, then deploy the API Worker and frontend:
 
 ```powershell
+cd frontend
+npm run build
+cd ..
 npx wrangler deploy
 npx wrangler deploy -c wrangler.cn.jsonc
 ```
 
-Review the Cloudflare resource names and bindings for your environment before deploying.
+Review the Cloudflare resource names and bindings in both Wrangler configuration files before deploying to another account or environment.
 
 ## Data and privacy
 

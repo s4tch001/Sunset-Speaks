@@ -33,6 +33,17 @@ function TrackerTable({ rows }) {
     <div className="card" style={{ maxWidth: '100%' }}>
       <div className="lesson-tracker-table-wrap">
         <table className="lesson-tracker-table">
+          <colgroup>
+            <col className="lesson-tracker-col-timestamp" />
+            <col className="lesson-tracker-col-student" />
+            <col className="lesson-tracker-col-material" />
+            <col className="lesson-tracker-col-pages" />
+            <col className="lesson-tracker-col-date" />
+            <col className="lesson-tracker-col-time" />
+            <col className="lesson-tracker-col-duration" />
+            <col className="lesson-tracker-col-status" />
+            <col className="lesson-tracker-col-remarks" />
+          </colgroup>
           <thead>
             <tr>
               {LESSON_TRACKER_HEADERS.map((h) => (

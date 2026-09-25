@@ -1,9 +1,28 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import Modal from '../../components/ui/Modal.jsx';
 import { dateToStr, parseDate } from '../../lib/format.js';
 import { sortSchedulesByTime } from '../../lib/scheduleHelpers.js';
 
 const DOW = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+export function CalLegend() {
+  return (
+      <div className="cal-legend">
+        <span className="cal-legend-item">
+          <span className="cal-dot green"></span>Present
+        </span>
+        <span className="cal-legend-item">
+          <span className="cal-dot red"></span>Absent
+        </span>
+        <span className="cal-legend-item">
+          <span className="cal-dot"></span>No report yet
+        </span>
+        <span className="cal-legend-item">
+          <span className="cal-dot purple"></span>Cancelled
+        </span>
+      </div>
+  );
+}
 
 // Teacher calendar grid (legacy renderCalendar teacher branch). Day cells show
 // event chips; clicking a day opens a read-only detail of that day's classes.
@@ -133,31 +152,105 @@ export default function TeacherCalendarView({ year, month, schedules, reports, o
     );
   }
 
+
+  // The same sessions and actions in a readable phone/tablet layout.
+  const todayStr = dateToStr(today);
+  const renderAgendaCard = (s, day) => {
+    const st = statusClass(s); // present | absent | no-report | cancelled
+    const isTrial = !!s.trial;
+    const hasNote = !!String(s.note || '').trim();
+    const d = new Date(year, month, day);
+    const isToday = dateToStr(d) === todayStr;
+    const stLabel =
+      st === 'present'
+        ? "Present"
+        : st === 'absent'
+          ? "Absent"
+          : st === 'cancelled'
+            ? "Cancelled"
+            : "No report yet";
+    return (
+      <div
+        key={s.id}
+        className={'tcal-card ' + st + (isToday ? ' is-today' : '')}
+        role="button"
+        tabIndex={0}
+        onClick={() => {
+          if (s.cancelled) setCancelledInfo(s);
+          else if (onSessionClick) onSessionClick(s);
+        }}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget || e.key !== 'Enter') return;
+          if (s.cancelled) setCancelledInfo(s);
+          else if (onSessionClick) onSessionClick(s);
+        }}
+      >
+        <div className="tcal-datecol">
+          <div className="tcal-dow">{d.toLocaleDateString('en-US', { weekday: 'short' })}</div>
+          <div className="tcal-daynum">{day}</div>
+          <div className="tcal-mon">{d.toLocaleDateString('en-US', { month: 'short' })}</div>
+        </div>
+        <div className="tcal-main">
+          <div className="tcal-time">
+            <i className="fa-regular fa-clock" aria-hidden="true"></i>
+            <span>{s.timeslot || '-'}</span>
+            {isTrial && <span className="tcal-trial">Trial</span>}
+          </div>
+          <div className="tcal-student">
+            <i className="fa-regular fa-user" aria-hidden="true"></i>
+            <span>{s.student || "Student"}</span>
+          </div>
+        </div>
+        <div className="tcal-side">
+          <span className={'tcal-badge ' + st}>{stLabel}</span>
+          {hasNote && (
+            <button
+              type="button"
+              className="tcal-note-btn"
+              title="View note"
+              aria-label={'View note for ' + (s.student || 'student')}
+              onClick={(e) => {
+                e.stopPropagation();
+                setNoteInfo(s);
+              }}
+            >
+              <i className="fa-solid fa-note-sticky" aria-hidden="true"></i>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  const agendaDays = Object.keys(dayMap).map(Number).sort((a, b) => a - b);
+  const agenda = (
+    <div className="tcal-agenda">
+      {!agendaDays.length && (
+        <div style={{ color: 'var(--text3)', fontSize: 13, padding: '8px 2px', textAlign: 'center' }}>
+          No classes scheduled.
+        </div>
+      )}
+      {agendaDays.map((day, index) => (
+        <Fragment key={day}>
+          {index > 0 && <div className="tcal-divider" aria-hidden="true"></div>}
+          {sortSchedulesByTime(dayMap[day]).map((s) => renderAgendaCard(s, day))}
+        </Fragment>
+      ))}
+    </div>
+  );
+
   return (
     <>
-      <div className="cal-grid">
+      {agenda}
+      <div className="cal-grid tcal-desktop">
         {DOW.map((d) => (
           <div className="cal-dow" key={d}>
             {d}
           </div>
         ))}
       </div>
-      <div className="cal-grid" id="cal-days-grid" style={{ marginTop: 6 }}>
+      <div className="cal-grid tcal-desktop" id="cal-days-grid" style={{ marginTop: 6 }}>
         {cells}
-      </div>
-      <div className="cal-legend">
-        <span className="cal-legend-item">
-          <span className="cal-dot green"></span>Present
-        </span>
-        <span className="cal-legend-item">
-          <span className="cal-dot red"></span>Absent
-        </span>
-        <span className="cal-legend-item">
-          <span className="cal-dot"></span>No report yet
-        </span>
-        <span className="cal-legend-item">
-          <span className="cal-dot purple"></span>Cancelled
-        </span>
       </div>
 
       <Modal

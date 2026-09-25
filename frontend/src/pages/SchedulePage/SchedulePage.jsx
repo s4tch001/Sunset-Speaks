@@ -9,7 +9,7 @@ import {
   normalizeAccountStatus,
 } from '../../lib/accountStatus.js';
 import AdminScheduleView from './AdminScheduleView.jsx';
-import TeacherCalendarView from './TeacherCalendarView.jsx';
+import TeacherCalendarView, { CalLegend } from './TeacherCalendarView.jsx';
 import ScheduleModal from './ScheduleModal.jsx';
 import CancelClassModal from './CancelClassModal.jsx';
 import CopyMoveModal from './CopyMoveModal.jsx';
@@ -328,6 +328,7 @@ export default function SchedulePage() {
         </div>
       </div>
       <div className='card' style={{ marginBottom: 20 }}>
+        {!isAdmin && <CalLegend />}
         <div
           className='schedule-month-controls'
           style={{

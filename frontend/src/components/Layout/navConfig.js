@@ -3,7 +3,6 @@
 // Sidebar uses the long label; mobile uses the short one.
 export const NAV_ITEMS = [
   { id: 'accounts', path: '/accounts', icon: 'fa-users', sidebarLabel: 'Accounts', mobileLabel: 'Accounts', adminOnly: true },
-  { id: 'students', path: '/students', icon: 'fa-user-graduate', sidebarLabel: 'Students', mobileLabel: 'Students', adminOnly: true },
   { id: 'schedule', path: '/schedule', icon: 'fa-calendar-days', sidebarLabel: 'Schedule', mobileLabel: 'Schedule', adminOnly: false },
   { id: 'reports', path: '/reports', icon: 'fa-chart-column', sidebarLabel: 'Class Reports', mobileLabel: 'Reports', adminOnly: true },
   { id: 'lesson-tracker', path: '/lesson-tracker', icon: 'fa-table-list', sidebarLabel: 'Lesson Tracker', mobileLabel: 'Tracker', adminOnly: false },

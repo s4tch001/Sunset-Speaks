@@ -115,7 +115,7 @@ export default function RemainingDevTools() {
   };
 
   return (
-    <>
+    <div className="remaining-devtools-stack">
       <div className="filter-bar">
         <span className="filter-label">
           Clear table data for a clean slate. Admin accounts are kept. Actions cannot be undone.
@@ -226,6 +226,6 @@ export default function RemainingDevTools() {
           />
         </label>
       </div>
-    </>
+    </div>
   );
 }

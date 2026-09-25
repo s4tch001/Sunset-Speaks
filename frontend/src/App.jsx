@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, useLocation } from './lib/router.jsx';
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from './lib/router.jsx';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { ThemeProvider } from './context/ThemeProvider.jsx';
 import { ToastProvider } from './context/ToastProvider.jsx';
@@ -25,7 +25,6 @@ import TermsOfService from './pages/public/TermsOfService.jsx';
 import SchedulePage from './pages/SchedulePage/SchedulePage.jsx';
 import LessonTrackerPage from './pages/LessonTrackerPage/LessonTrackerPage.jsx';
 import AccountsPage from './pages/AccountsPage/AccountsPage.jsx';
-import StudentsPage from './pages/StudentsPage/StudentsPage.jsx';
 import ReportsPage from './pages/ReportsPage/ReportsPage.jsx';
 import RemainingClassesPage from './pages/RemainingClassesPage/RemainingClassesPage.jsx';
 
@@ -87,8 +86,8 @@ function AppBody() {
 
           {/* Admin only */}
           <Route element={<RequireRole role="admin" />}>
-            <Route path="/accounts" element={<AccountsPage />} />
-            <Route path="/students" element={<StudentsPage />} />
+            <Route path="/accounts/*" element={<AccountsPage />} />
+            <Route path="/students" element={<Navigate to="/accounts/students" replace />} />
             <Route path="/reports" element={<ReportsPage />} />
 
             {/* Admin + view_classes permission */}

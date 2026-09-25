@@ -26,6 +26,8 @@ export default function ReportFilingModal({ open, onClose, session }) {
   const { user } = useAuth();
   const editorRef = useRef(null);
   const fileRef = useRef(null);
+  const aiRequestInFlightRef = useRef(false);
+  const aiRequestVersionRef = useRef(0);
 
   const [absent, setAbsent] = useState(false);
   const [absentReason, setAbsentReason] = useState('');
@@ -58,6 +60,17 @@ export default function ReportFilingModal({ open, onClose, session }) {
   };
   const [busy, setBusy] = useState(false);
   const [savingDraft, setSavingDraft] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiPreviewOpen, setAiPreviewOpen] = useState(false);
+  const [aiPreview, setAiPreview] = useState('');
+  const [aiUsage, setAiUsage] = useState({
+    remaining: 20,
+    limit: 20,
+    window_minutes: 1440,
+    period: 'day',
+    resets_at: '',
+  });
+  const [aiUsageLoading, setAiUsageLoading] = useState(true);
   const [lightbox, setLightbox] = useState(null);
   const [draftNote, setDraftNote] = useState(null);
   // Which required fields are missing (drives the red highlight on submit).
@@ -65,10 +78,21 @@ export default function ReportFilingModal({ open, onClose, session }) {
   const clearErr = (k) => setErrors((e) => (e[k] ? { ...e, [k]: false } : e));
 
   const existingReport = session ? data.getReportForSchedule(session.id) : null;
+  const aiResetTime = aiUsage.resets_at
+    ? new Date(aiUsage.resets_at).toLocaleTimeString('en-US', {
+        timeZone: 'Asia/Manila',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      })
+    : '';
+  const aiLimitReached = !aiUsageLoading && Number(aiUsage.remaining) <= 0;
 
   // Populate the form on open (draft takes precedence over a filed report).
   useEffect(() => {
     if (!open || !session) return;
+    aiRequestVersionRef.current += 1;
+    aiRequestInFlightRef.current = false;
     const draft = data.getDraftForSchedule(session.id);
     const src = draft || existingReport || {};
     setAbsent(!!src.absent);
@@ -82,6 +106,9 @@ export default function ReportFilingModal({ open, onClose, session }) {
     setUploadStatus('');
     setBusy(false);
     setSavingDraft(false);
+    setAiBusy(false);
+    setAiPreviewOpen(false);
+    setAiPreview('');
     setErrors({});
     setDraftNote(draft ? 'Draft loaded' : null);
     loadHistory();
@@ -90,6 +117,49 @@ export default function ReportFilingModal({ open, onClose, session }) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, session]);
+
+  useEffect(() => {
+    if (open) return;
+    aiRequestVersionRef.current += 1;
+    aiRequestInFlightRef.current = false;
+    setAiBusy(false);
+    setAiPreviewOpen(false);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !session) return undefined;
+    let active = true;
+    setAiUsageLoading(true);
+    apiFetch('/ai/compose-report/usage')
+      .then((result) => {
+        if (active && result?.usage) setAiUsage(result.usage);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setAiUsageLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, session]);
+
+  // If the report window stays open across the daily reset, refresh the count
+  // automatically so the button becomes available again without a page reload.
+  useEffect(() => {
+    if (!open || !aiUsage.resets_at) return undefined;
+    const delay = new Date(aiUsage.resets_at).getTime() - Date.now() + 1000;
+    if (!Number.isFinite(delay) || delay <= 0) return undefined;
+    const timer = window.setTimeout(() => {
+      setAiUsageLoading(true);
+      apiFetch('/ai/compose-report/usage')
+        .then((result) => {
+          if (result?.usage) setAiUsage(result.usage);
+        })
+        .catch(() => {})
+        .finally(() => setAiUsageLoading(false));
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [open, aiUsage.resets_at]);
 
   const onPaste = (e) => {
     // Paste as plain text, preserving line breaks (legacy editor paste handler).
@@ -186,6 +256,20 @@ export default function ReportFilingModal({ open, onClose, session }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uploadOpen]);
 
+  // Keep Escape scoped to the AI preview so it does not also close the report
+  // composer underneath it.
+  useEffect(() => {
+    if (!aiPreviewOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        setAiPreviewOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [aiPreviewOpen]);
+
   // While the upload modal is open, Escape closes only it (not the whole report).
   // Capture phase + stopImmediatePropagation pre-empts the report Modal's handler.
   useEffect(() => {
@@ -236,6 +320,70 @@ export default function ReportFilingModal({ open, onClose, session }) {
     } finally {
       setSavingDraft(false);
     }
+  };
+
+  const composeWithAi = async () => {
+    if (aiRequestInFlightRef.current) return;
+    if (aiLimitReached) {
+      toast(`Daily AI Composer limit reached. Try again after ${aiResetTime || 'the daily reset'}.`);
+      return;
+    }
+    const notes = String(
+      editorRef.current?.innerText || stripReportHtml(editorRef.current?.innerHTML || ''),
+    ).trim();
+    if (!notes) {
+      toast('Write some rough lesson notes first. Tagalog, Taglish, or English is okay.');
+      editorRef.current?.focus();
+      return;
+    }
+    if (notes.length > 8000) {
+      toast('Please shorten the lesson notes to 8,000 characters or fewer.');
+      return;
+    }
+
+    aiRequestInFlightRef.current = true;
+    const requestVersion = ++aiRequestVersionRef.current;
+    setAiBusy(true);
+    try {
+      const result = await apiFetch('/ai/compose-report', 'POST', {
+        schedule_id: session.id,
+        notes,
+        material: book.trim(),
+        pages: pages.trim(),
+        class_duration: classDuration.trim(),
+      });
+      if (requestVersion !== aiRequestVersionRef.current) return;
+      if (!result?.report) throw new Error('No report was generated');
+      if (result.usage) setAiUsage(result.usage);
+      setAiPreview(result.report);
+      setAiPreviewOpen(true);
+    } catch (e) {
+      if (requestVersion === aiRequestVersionRef.current) {
+        if (e.data?.usage) setAiUsage(e.data.usage);
+        toast(e.message || 'AI Composer is temporarily unavailable.');
+      }
+    } finally {
+      if (requestVersion === aiRequestVersionRef.current) {
+        aiRequestInFlightRef.current = false;
+        setAiBusy(false);
+      }
+    }
+  };
+
+  const useAiReport = () => {
+    if (!editorRef.current || !aiPreview.trim()) return;
+    // Build text nodes + <br> elements so the structured report keeps its line
+    // breaks without ever interpreting model output as HTML.
+    const fragment = document.createDocumentFragment();
+    aiPreview.trim().replace(/\r\n?/g, '\n').split('\n').forEach((line, index) => {
+      if (index > 0) fragment.appendChild(document.createElement('br'));
+      if (line) fragment.appendChild(document.createTextNode(line));
+    });
+    editorRef.current.replaceChildren(fragment);
+    clearErr('content');
+    setDraftNote('AI draft added — please review it before submitting.');
+    setAiPreviewOpen(false);
+    editorRef.current.focus();
   };
 
   const submit = async () => {
@@ -372,7 +520,20 @@ export default function ReportFilingModal({ open, onClose, session }) {
             <DatalistOptions id="report-hist-classDuration" values={history.classDuration} />
           </div>
           <div className="form-group">
-            <label>Lesson Memo &amp; Feedback</label>
+            <div className="report-memo-heading">
+              <label>Lesson Memo &amp; Feedback</label>
+              <button
+                type="button"
+                className={'btn btn-outline btn-sm ai-compose-btn' + (aiLimitReached ? ' limit-reached' : '')}
+                onClick={composeWithAi}
+                disabled={aiBusy || aiLimitReached}
+                aria-busy={aiBusy}
+                title={aiLimitReached ? `Daily limit reached. Resets at ${aiResetTime}.` : 'Generate an English class report'}
+              >
+                <i className={aiBusy ? 'fa-solid fa-spinner fa-spin' : aiLimitReached ? 'fa-solid fa-ban' : 'fa-solid fa-wand-magic-sparkles'} aria-hidden="true"></i>
+                {aiBusy ? ' Composing...' : aiLimitReached ? ' Daily Limit Reached' : ' AI Composer'}
+              </button>
+            </div>
             <div
               ref={editorRef}
               className={'report-editor' + (errors.content ? ' required-error' : '')}
@@ -382,6 +543,19 @@ export default function ReportFilingModal({ open, onClose, session }) {
               onInput={() => clearErr('content')}
               data-placeholder="Write your class report here…"
             ></div>
+            <div className="ai-composer-hint">
+              Write rough notes in Tagalog, Taglish, or English, then generate an editable English draft.
+            </div>
+            <div className={'ai-usage' + (aiUsage.remaining === 0 ? ' exhausted' : '')}>
+              <div className="ai-usage-count">
+                <i className="fa-solid fa-bolt" aria-hidden="true"></i>
+                <strong>{aiUsageLoading ? '—' : `${aiUsage.remaining}/${aiUsage.limit}`}</strong>
+                <span>generations remaining</span>
+              </div>
+              <div className="ai-usage-info">
+                {aiResetTime ? `Resets at ${aiResetTime}.` : 'Daily limit'}
+              </div>
+            </div>
           </div>
           <div className="form-group">
             <label>Images</label>
@@ -540,6 +714,34 @@ export default function ReportFilingModal({ open, onClose, session }) {
         <div className="modal-footer">
           <button className="btn btn-secondary" onClick={() => { setUploadOpen(false); setDragActive(false); }}>
             Done
+          </button>
+        </div>
+      </Modal>
+      <Modal
+        open={open && aiPreviewOpen}
+        onClose={() => setAiPreviewOpen(false)}
+        title="AI Composer Preview"
+        maxWidth="900px"
+        closeOnOverlay={false}
+      >
+        <div className="modal-body ai-preview-body">
+          <p className="ai-preview-note">
+            Review and edit this draft before adding it to the report. AI can make mistakes.
+          </p>
+          <textarea
+            className="form-control ai-preview-text"
+            value={aiPreview}
+            onChange={(e) => setAiPreview(e.target.value)}
+            maxLength={8000}
+            aria-label="Generated English class report"
+          />
+        </div>
+        <div className="modal-footer ai-preview-actions">
+          <button type="button" className="btn btn-secondary" onClick={() => setAiPreviewOpen(false)}>
+            Keep Original
+          </button>
+          <button type="button" className="btn btn-primary" onClick={useAiReport} disabled={!aiPreview.trim()}>
+            Use This Report
           </button>
         </div>
       </Modal>

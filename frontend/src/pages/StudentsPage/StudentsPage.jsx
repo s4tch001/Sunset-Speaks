@@ -10,7 +10,7 @@ import AccountActionsMenu from '../../components/ui/AccountActionsMenu.jsx';
 import { SkeletonTableRows } from '../../components/ui/Skeleton.jsx';
 import StudentModal from './StudentModal.jsx';
 
-export default function StudentsPage() {
+export default function StudentsPage({ embedded = false, openAddSignal = 0 }) {
   const toast = useToast();
   const showConfirm = useConfirm();
   const data = useData();
@@ -22,6 +22,14 @@ export default function StudentsPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const searchTimer = useRef(null);
+  const lastOpenAddSignal = useRef(openAddSignal);
+
+  useEffect(() => {
+    if (openAddSignal === lastOpenAddSignal.current) return;
+    lastOpenAddSignal.current = openAddSignal;
+    setEditing(null);
+    setModalOpen(true);
+  }, [openAddSignal]);
 
   const fetchStudents = useCallback(async (q) => {
     try {
@@ -179,7 +187,7 @@ export default function StudentsPage() {
 
   return (
     <section className="page active" id="page-students">
-      <div className="page-header">
+      {!embedded && <div className="page-header">
         <div>
           <div className="page-title">Students</div>
           <div className="page-sub">Manage student list</div>
@@ -187,7 +195,7 @@ export default function StudentsPage() {
         <button className="btn btn-primary" onClick={openAdd}>
           + Add Student
         </button>
-      </div>
+      </div>}
       <div className="filter-bar">
         <span className="filter-label">{totalLabel}</span>
         <input
@@ -201,7 +209,7 @@ export default function StudentsPage() {
       </div>
       <div className="card">
         <div className="table-wrap">
-          <table>
+          <table className="stack-cards">
             <thead>
               <tr>
                 <th>Student Name</th>
@@ -259,7 +267,7 @@ export default function StudentsPage() {
                         ];
                   return (
                     <tr key={s.id}>
-                      <td>
+                      <td className="account-name-cell">
                         <span style={{ fontWeight: 600, wordBreak: 'break-word' }}>
                           {s.name}
                         </span>
@@ -274,10 +282,10 @@ export default function StudentsPage() {
                           </div>
                         )}
                       </td>
-                      <td style={{ color: 'var(--text2)', fontSize: 14 }}>
+                      <td data-label="Notes" style={{ color: 'var(--text2)', fontSize: 14 }}>
                         {s.notes || '-'}
                       </td>
-                      <td>
+                      <td data-label="Status">
                         <StatusBadge account={s} />
                       </td>
                       <td className="account-actions-cell">
