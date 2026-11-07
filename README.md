@@ -85,7 +85,7 @@ Google Drive export support optionally reads the Worker variable `GOOGLE_DRIVE_C
 
 ### Feedback AI Composer
 
-The Feedback AI Composer runs through the authenticated Worker API and Cloudflare Workers AI. It uses `@cf/meta/llama-3.1-8b-instruct-fp8`, configured by the `AI` binding in `wrangler.jsonc`; it does not need a separate model-provider API key. The AI Composer button in Lesson Memo & Feedback opens a separate modal. Teachers can enter feedback notes in Tagalog, Taglish, or English, expand the notes area, generate English feedback, edit the result, and copy it to the clipboard. The modal is responsive for mobile screens. Teachers write Vocabulary, Mispronounced Words, Grammar Check, and all other report sections manually.
+The Feedback AI Composer runs through the authenticated Worker API and Cloudflare Workers AI. It uses `@cf/google/gemma-4-26b-a4b-it`, configured by the `AI` binding in `wrangler.jsonc`; it does not need a separate model-provider API key. The AI Composer button in Lesson Memo & Feedback opens a separate modal. Teachers can enter feedback notes in Tagalog, Taglish, or English, expand the notes area, generate English feedback, edit the result, and copy it to the clipboard. The modal is responsive for mobile screens. Teachers write Vocabulary, Mispronounced Words, Grammar Check, and all other report sections manually.
 
 The copied draft has this format:
 
