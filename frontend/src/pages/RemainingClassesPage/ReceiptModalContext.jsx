@@ -38,7 +38,9 @@ export function ReceiptModalProvider({ children }) {
   useEffect(() => {
     if (!desc) return undefined;
     return onRealtime('sync', (msg) => {
-      if (msg && msg.resource === 'transactions') setRefreshKey((k) => k + 1);
+      if (msg && ['transactions', 'schedules', 'reports'].includes(msg.resource)) {
+        setRefreshKey((k) => k + 1);
+      }
     });
   }, [desc]);
 
@@ -262,6 +264,9 @@ function ReceiptList({ desc, refreshKey, teachers, toast, confirm, notifyChanged
               ) : (
                 <span className="receipt-select-rem">{remaining} remaining</span>
               )}
+              {(remaining < 0 || g.items.some((it) => it.receipt_needs_review)) && (
+                <span className="bal-badge badge-empty">Needs review</span>
+              )}
               <button
                 className="btn btn-sm btn-ghost receipt-delete-btn"
                 title="Delete receipt"
@@ -316,6 +321,7 @@ function ReceiptCard({ desc, refreshKey, teachers, toast, confirm, refresh, noti
     let alive = true;
     loadMergedUsage(model.tableSources, model.isUnlimited ? [] : model.consumedTxns, teachers, {
       remainingCls: model.remaining,
+      available: model.available,
       unlimited: model.isUnlimited,
     })
       .then((rows) => {
@@ -676,6 +682,7 @@ function ReceiptCard({ desc, refreshKey, teachers, toast, confirm, refresh, noti
 
         <div className="receipt-remaining-line">
           Remaining Class: <strong>{remainingDisplay}</strong>
+          {model.needsReview && <span className="bal-badge badge-empty">Needs review</span>}
         </div>
 
         {!viewOnly && (

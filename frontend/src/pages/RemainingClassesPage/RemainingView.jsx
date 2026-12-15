@@ -58,7 +58,7 @@ export default function RemainingView() {
   useEffect(
     () =>
       onRealtime('sync', (msg) => {
-        if (msg && (msg.resource === 'transactions' || msg.resource === 'students')) load();
+        if (msg && (msg.resource === 'transactions' || msg.resource === 'students' || msg.resource === 'schedules' || msg.resource === 'reports')) load();
       }),
     [load],
   );
@@ -118,6 +118,8 @@ export default function RemainingView() {
                 <span className="rbc-name">{e.s.name}</span>
                 <span className="rbc-badges">
                   <span className={'bal-badge ' + e.badgeClass}>{e.badgeText}</span>
+                  {!!e.s.needs_review && <span className="bal-badge badge-empty">Needs review</span>}
+                  {Number(e.s.pending_charges) > 0 && <span className="bal-badge badge-low">{e.s.pending_charges} pending charge(s)</span>}
                   {e.inactive && <span className="bal-badge badge-empty">{e.inactive}</span>}
                 </span>
               </span>

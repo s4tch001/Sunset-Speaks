@@ -1308,7 +1308,7 @@ async function ensureCapacitySchema(env) {
 
 // Shared by reads and conditional writes. The default scope binds one student ID.
 // The all-student variant powers list endpoints without per-student queries.
-function classCapacitySql(allStudents = false) {
+function classCapacitySql(allStudents = false, receiptPage = false) {
   return `WITH ledger AS (
     SELECT ct.id, ct.student_id, ct.receipt_no, ct.type,
            ${receiptIssueDateSql('ct')} AS issued_on,
@@ -1322,6 +1322,7 @@ function classCapacitySql(allStudents = false) {
       LEFT JOIN class_usage cu ON cu.transaction_id=ct.id
       LEFT JOIN schedules s ON s.id=cu.schedule_id
       WHERE ct.type!='cancel-monthly-fee' ${allStudents ? '' : 'AND ct.student_id=?'}
+        ${receiptPage ? 'AND ct.student_id IN (SELECT student_id FROM receipt_page)' : ''}
       GROUP BY ct.id
   ), line_capacity AS (
     SELECT *, MAX(0, remaining - reserved - floating) AS line_free FROM ledger
@@ -4256,28 +4257,26 @@ export default {
             await ensureClassTransactionsSchema(env);
             await ensureTxnNameSnapshots(env);
             const studentId = Number(url.searchParams.get('student_id'));
-            // Prefer the live name (handles renames); fall back to the stored snapshot so the
-            // record survives deletion of the student or teacher.
-            // with_remaining=1 → only return rows whose receipt still has a positive class
-            // balance (or an active monthly fee). Mirrors the list view's hasRemaining logic so
-            // the "click a student" list shows just the receipts that still have classes left.
-            const withRemaining =
-              url.searchParams.get('with_remaining') === '1';
-            let query =
-              "SELECT ct.*, COALESCE(NULLIF(s.name,''), ct.student_name) AS student_name, COALESCE(NULLIF(tch.fullname,''), ct.teacher_name) AS teacher_name FROM class_transactions ct LEFT JOIN students s ON ct.student_id = s.id LEFT JOIN teachers tch ON ct.teacher_id = tch.id";
+            await ensureCapacitySchema(env);
+            let query = `${classCapacitySql(!studentId)}
+              SELECT ct.*, COALESCE(NULLIF(s.name,''), ct.student_name) AS student_name,
+                     COALESCE(NULLIF(tch.fullname,''), ct.teacher_name) AS teacher_name,
+                     COALESCE(r.reserved,0) AS receipt_reserved,
+                     COALESCE(MIN(r.free,c.available),0) AS receipt_available,
+                     COALESCE(r.needs_review,0) AS receipt_needs_review,
+                     (SELECT COUNT(*) FROM pending_class_charges p
+                       WHERE p.student_id=ct.student_id AND p.status='pending') AS pending_charges
+                FROM class_transactions ct
+                LEFT JOIN students s ON ct.student_id=s.id
+                LEFT JOIN teachers tch ON ct.teacher_id=tch.id
+                LEFT JOIN receipt_capacity r ON r.student_id=ct.student_id AND r.receipt_no IS ct.receipt_no
+                LEFT JOIN student_capacity c ON c.student_id=ct.student_id`;
             const params = [];
             if (studentId) {
-              query += ' WHERE ct.student_id = ?';
-              params.push(studentId);
-              if (withRemaining) {
-                query +=
-                  ' AND ct.receipt_no IN (SELECT receipt_no FROM class_transactions' +
-                  " WHERE student_id = ? AND type <> 'cancel-monthly-fee'" +
-                  ' GROUP BY receipt_no' +
-                  " HAVING COALESCE(SUM(CASE WHEN type='monthly-fee' THEN 0 ELSE remaining_classes END),0) > 0" +
-                  " OR MAX(CASE WHEN type='monthly-fee' AND status='active' THEN 1 ELSE 0 END) = 1)";
-                params.push(studentId);
-              }
+              query += ' WHERE ct.student_id=?';
+              params.push(studentId, studentId);
+              if (url.searchParams.get('with_remaining') === '1')
+                query += ' AND (r.remaining>0 OR r.monthly=1 OR r.needs_review=1)';
             }
             query += ' ORDER BY ct.id';
             const { results } = await env.DB.prepare(query)
@@ -5229,6 +5228,16 @@ export default {
             query += ' LIMIT ?';
             params.push(limit + 1); // one extra row tells us whether more pages remain
           }
+          await ensureCapacitySchema(env);
+          // Compute full student balances only for students on this page.
+          query = `${classCapacitySql(true, true)}, receipt_page AS (${query})
+            SELECT p.*, COALESCE(r.reserved,0) AS reserved,
+                   COALESCE(MIN(r.free,c.available),0) AS available,
+                   COALESCE(r.needs_review,0) AS needs_review
+              FROM receipt_page p
+              LEFT JOIN receipt_capacity r ON r.student_id=p.student_id AND r.receipt_no=p.receipt_no
+              LEFT JOIN student_capacity c ON c.student_id=p.student_id
+              ORDER BY CAST(substr(p.receipt_no,6) AS INTEGER) DESC, p.receipt_no DESC`;
           const { results } = await env.DB.prepare(query)
             .bind(...params)
             .all();

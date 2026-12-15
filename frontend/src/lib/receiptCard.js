@@ -102,9 +102,9 @@ export function buildCardModel(txns, receiptNo, studentName, teachers) {
   const transactionNo = head ? (head.transaction_no || '').trim() : '';
   const remarks = head ? (head.notes || '').trim() : '';
   const summaryItems = [...creditExtras, ...transferIns, ...transferOuts, ...refunds, ...manualDeductions];
-  const isUnlimited = !!monthlyItem;
-  const tableSources = isUnlimited ? [...additions, monthlyItem] : additions;
-  const remainingDisplay = monthlyActive ? 'Unlimited' : monthlyItem ? 0 : remaining;
+  const isUnlimited = !!monthlyActive;
+  const tableSources = monthlyItem ? [...additions, monthlyItem] : additions;
+  const remainingDisplay = monthlyActive ? 'Unlimited' : remaining;
   // Identity used by the inline editor: the header fields (date/transaction_no/notes) live on the
   // head txn; receipt_no lives on every row in the group (keyed by student_id + receipt_no).
   const studentId = head ? head.student_id : items[0] ? items[0].student_id : 0;
@@ -126,6 +126,8 @@ export function buildCardModel(txns, receiptNo, studentName, teachers) {
     monthlyPayments,
     cancelItem,
     remaining,
+    available: head?.receipt_available,
+    needsReview: remaining < 0 || items.some((t) => Number(t.receipt_needs_review) > 0),
     summaryItems,
     isUnlimited,
     tableSources,
@@ -145,20 +147,23 @@ export async function loadMergedUsage(additions, consumedTxns, teachers, opts = 
       : [];
   }
   const slots = [];
-  if (opts.unlimited) {
-    for (const it of additions) {
-      for (const u of usageByTxn[it.id] || []) slots.push({ type: it.type, usage: u, txnId: it.id });
+  const freeSlots = [];
+  for (const it of additions) {
+    const usage = usageByTxn[it.id] || [];
+    for (const entry of usage) {
+      slots.push({ type: it.type, usage: entry, txnId: it.id });
     }
-  } else {
-    for (const it of additions) {
-      const n = it.total_classes || 0;
-      const us = usageByTxn[it.id] || [];
-      for (let k = 0; k < n; k++) slots.push({ type: it.type, usage: us[k] || null, txnId: it.id });
+    if (it.type === 'monthly-fee' || opts.unlimited) continue;
+    const free = Math.min(
+      Math.max(0, Number(it.total_classes) - usage.length),
+      Math.max(0, Number(it.remaining_classes) - usage.filter((entry) => !entry.charged).length),
+    );
+    for (let k = 0; k < free; k++) {
+      freeSlots.push({ type: it.type, txnId: it.id });
     }
   }
-  const reportedSlots = slots.filter((s) => s.usage && s.usage.report_id);
-  const reservedSlots = slots.filter((s) => s.usage && !s.usage.report_id);
-  const freeSlots = slots.filter((s) => !s.usage);
+  const reportedSlots = slots.filter(({ usage }) => usage.report_id || usage.charged);
+  const reservedSlots = slots.filter(({ usage }) => !usage.report_id && !usage.charged);
 
   const consumedUnits = [];
   for (const t of consumedTxns || []) {
@@ -167,16 +172,11 @@ export async function loadMergedUsage(additions, consumedTxns, teachers, opts = 
     const typeTxt = t.type === 'refund' ? 'Refund' : 'Transfer';
     for (let i = 0; i < q; i++) consumedUnits.push({ label, typeTxt, date: t.date || '' });
   }
-  const consumedSlots = freeSlots.slice(0, consumedUnits.length);
-  const remaining = opts.remainingCls != null ? opts.remainingCls : slots.length - reportedSlots.length - consumedUnits.length;
-  const reservedShown = opts.unlimited ? reservedSlots : reservedSlots.slice(0, Math.max(0, remaining));
-  const availableCount = opts.unlimited ? 0 : Math.max(0, remaining - reservedShown.length);
-  // When deductions (manual subtract / refund / transfer-out) shrink the balance below the
-  // number of free slots, consume the OLDEST classes first (FIFO) and keep the NEWEST
-  // additions visible — so a freshly-added Promo/Compensation row shows its OWN type
-  // instead of being hidden behind an earlier Manual/Class-Package slot.
-  const availPool = freeSlots.slice(consumedUnits.length);
-  const availableSlots = availableCount >= availPool.length ? availPool : availPool.slice(availPool.length - availableCount);
+  const remaining = opts.remainingCls ?? freeSlots.length - consumedUnits.length;
+  const held = reservedSlots.filter(({ usage }) => Number(usage.schedule_id) > 0).length;
+  const availableCount = opts.unlimited ? 0 : Math.max(0, Number(opts.available ?? remaining - held));
+  // Show the newest unused slots after signed deductions reduce receipt capacity.
+  const availableSlots = availableCount > 0 ? freeSlots.slice(-availableCount) : [];
 
   const matOf = (u) => (u.report_id ? u.report_book || u.materials || '' : u.materials || '');
   const pagesOf = (u) => (u.report_id ? u.report_pages || u.pages || '' : u.pages || '');
@@ -191,8 +191,7 @@ export async function loadMergedUsage(additions, consumedTxns, teachers, opts = 
   const rows = [];
   let no = 0;
   // Consumed (transferred-out / refunded) rows go at the TOP of the list.
-  for (let i = 0; i < consumedSlots.length; i++) {
-    const cu = consumedUnits[i];
+  for (const cu of consumedUnits) {
     const rem = cu.label + (cu.date ? ' · ' + cu.date : '');
     rows.push({
       cls: 'row-consumed',
@@ -207,7 +206,7 @@ export async function loadMergedUsage(additions, consumedTxns, teachers, opts = 
     const u = s.usage;
     const remarks = u.report_absent
       ? getReportAbsentLabel({ absent: 1, absent_reason: u.report_absent_reason, absent_other: u.report_absent_other })
-      : 'Completed';
+      : u.report_id ? 'Completed' : 'Charged';
     const absClass = remarks.toLowerCase().startsWith('absent') ? 'row-absent' : '';
     rows.push({
       cls: absClass,
@@ -218,7 +217,7 @@ export async function loadMergedUsage(additions, consumedTxns, teachers, opts = 
       ],
     });
   }
-  for (const s of reservedShown) {
+  for (const s of reservedSlots) {
     no++;
     const u = s.usage;
     rows.push({
@@ -258,6 +257,7 @@ export async function fetchReceiptCard(studentId, receiptNo, studentName, teache
   if (model.tableSources.length) {
     usageRows = await loadMergedUsage(model.tableSources, model.isUnlimited ? [] : model.consumedTxns, teachers, {
       remainingCls: model.remaining,
+      available: model.available,
       unlimited: model.isUnlimited,
     });
   }

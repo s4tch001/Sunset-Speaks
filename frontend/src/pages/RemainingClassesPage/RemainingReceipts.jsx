@@ -89,7 +89,7 @@ export default function RemainingReceipts() {
   useEffect(
     () =>
       onRealtime('sync', (msg) => {
-        if (msg && msg.resource === 'transactions') {
+        if (msg && ['transactions', 'schedules', 'reports'].includes(msg.resource)) {
           beforeRef.current = null;
           fetchPage(true);
         }
@@ -177,6 +177,7 @@ export default function RemainingReceipts() {
                 <span className="rbc-avatar"><i className="fa-solid fa-receipt"></i></span>
                 <span className="rbc-main">
                   <span className="rbc-name">{r.receipt_no}</span>
+                  {!!r.needs_review && <span className="bal-badge badge-empty">Needs review</span>}
                   {monthly ? (
                     <span className="bal-badge badge-monthly">Monthly Fee</span>
                   ) : r.remaining > 0 ? (
