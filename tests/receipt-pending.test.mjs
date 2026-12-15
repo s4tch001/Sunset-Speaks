@@ -8,6 +8,25 @@ const getReports = (harness) => harness.success('GET', '/reports');
 const getDrafts = (harness) => harness.success('GET', '/report-drafts');
 const getUsage = (harness, id) => harness.success('GET', `/class-usage?schedule_id=${id}`);
 
+test('opening a monthly enrollment preserves an earlier funded package reservation', async (t) => {
+  const harness = await createWorkerHarness(t);
+  const { id: funding } = await credit(harness, 2);
+  const date = '2026-04-02';
+  const { id } = await harness.success('POST', '/schedules', {
+    teacher_id: 1, student_id: 1, date, timeslot: '14:00 - 14:25',
+  });
+  const [reserved] = await getUsage(harness, id);
+  assert.equal(reserved.transaction_id, funding);
+  await credit(harness, 0, { type: 'monthly-fee', receipt_no: '2026-002', status: 'active' });
+  await report(harness, { id, date });
+  const [charged] = await getUsage(harness, id);
+  assert.equal(charged.id, reserved.id);
+  assert.equal(charged.transaction_id, funding);
+  assert.equal(charged.charged, 1);
+  assert.equal((await capacity(harness)).balance, 1);
+  assert.equal((await capacity(harness)).pending_charges, 0);
+});
+
 function record(harness, id) {
   return harness.database.prepare('SELECT * FROM pending_class_charges WHERE schedule_id = ?').get(id);
 }

@@ -25,3 +25,11 @@ node scripts/receipt-reconcile.mjs rollback copy.sqlite before.sqlite.rollback.j
 ```
 
 The module exports `audit(databaseSync, studentId?)` returning an array, `await applyPlan(filename, reviewedPlan, backupPath)` returning the rollback map and `rollbackPlan(filename, rollbackMap)` returning the restored plan.
+
+Run the optional regression against the December 15 project snapshot. The test applies and rolls back Ava's plan on a temporary SQLite copy.
+
+```powershell
+$env:SUNSET_RECEIPT_SNAPSHOT = '2026-12-15-ss-ots.sql'
+node --test tests/receipt-reconcile.test.mjs
+Remove-Item Env:SUNSET_RECEIPT_SNAPSHOT
+```

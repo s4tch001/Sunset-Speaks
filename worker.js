@@ -1193,7 +1193,6 @@ function reportChargeStatements(env, sid, scheduleId, teacherId) {
         JOIN student_capacity c USING (student_id)
         JOIN schedules s ON s.id=u.schedule_id
        WHERE u.charged=0 AND l.type!='monthly-fee' AND s.trial=0 AND s.cancelled=0
-         AND c.has_monthly_fee=0
     )
     DELETE FROM class_usage WHERE schedule_id=? AND charged=0 AND ${fresh}
       AND transaction_id NOT IN (SELECT id FROM line_capacity WHERE type='monthly-fee')

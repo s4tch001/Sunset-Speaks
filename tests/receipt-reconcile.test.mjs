@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -92,4 +92,46 @@ test('reconciliation leaves questionable legacy chronology and arithmetic for re
   database.exec("UPDATE class_transactions SET created_at='2026-02-01',date='2026-02-01' WHERE id=3");
   database.exec('UPDATE class_transactions SET remaining_classes=7 WHERE id=3');
   assert.equal(audit(database, 1)[0].status, 'review');
+});
+
+const decemberSnapshot = process.env.SUNSET_RECEIPT_SNAPSHOT;
+test('December 15 snapshot preserves Ava\'s complete ledger through apply and rollback', {
+  skip: decemberSnapshot ? false : 'Set SUNSET_RECEIPT_SNAPSHOT to the December 15 SQL dump',
+}, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), 'receipt-snapshot-test-'));
+  const filename = join(folder, 'copy.sqlite');
+  let database = new DatabaseSync(':memory:');
+  t.after(async () => {
+    database?.close();
+    await rm(folder, { recursive: true, force: true });
+  });
+  database.exec(await readFile(decemberSnapshot, 'utf8'));
+  const cases = audit(database);
+  assert.equal(cases.filter(({ status }) => status === 'ready').length, 10);
+  assert.equal(cases.filter(({ status }) => status === 'review').length, 2);
+  const plan = cases.find(({ student_id }) => student_id === 26);
+  assert.equal(plan.status, 'ready');
+  assert.equal(plan.moves.length, 7);
+  database.prepare('VACUUM INTO ?').run(filename);
+  database.close();
+  database = new DatabaseSync(filename);
+
+  const receipts = () => database.prepare(`
+    SELECT sum(remaining_classes) AS balance FROM class_transactions
+    WHERE student_id=26 GROUP BY receipt_no ORDER BY receipt_no
+  `).all().map(({ balance }) => balance);
+  const usage = () => database.prepare(`
+    SELECT count(*) AS classes, sum(u.charged) AS charged
+    FROM class_usage u JOIN class_transactions t ON t.id=u.transaction_id
+    WHERE t.student_id=26
+  `).get();
+  const originalUsage = usage();
+  assert.deepEqual(receipts(), [-3, 2, 33]);
+  assert.deepEqual({ ...originalUsage }, { classes: 47, charged: 43 });
+  const rollback = await applyPlan(filename, plan, join(folder, 'before.sqlite'));
+  assert.deepEqual(receipts(), [0, 0, 32]);
+  assert.deepEqual(usage(), originalUsage);
+  rollbackPlan(filename, rollback);
+  assert.deepEqual(receipts(), [-3, 2, 33]);
+  assert.deepEqual(usage(), originalUsage);
 });
