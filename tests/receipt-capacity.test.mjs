@@ -5,12 +5,12 @@ import { createWorkerHarness } from './worker-harness.mjs';
 const oldReceipt = '2026-001';
 const newReceipt = '2026-002';
 
-function seedLine({ database }, receiptNo, type, total, remaining, date = '2026-01-01') {
+function seedLine({ database }, receiptNo, type, total, remaining, date = '2026-01-01', studentId = 1) {
   const result = database.prepare(`
     INSERT INTO class_transactions
       (student_id, receipt_no, type, total_classes, remaining_classes, date)
-    VALUES (1, ?, ?, ?, ?, ?)
-  `).run(receiptNo, type, total, remaining, date);
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(studentId, receiptNo, type, total, remaining, date);
   return result.lastInsertRowid;
 }
 
@@ -44,8 +44,8 @@ async function book(harness, day) {
   return usages[0];
 }
 
-async function receiptBalances(harness) {
-  const lines = await harness.success('GET', '/class-transactions?student_id=1');
+async function receiptBalances(harness, studentId = 1) {
+  const lines = await harness.success('GET', `/class-transactions?student_id=${studentId}`);
   const balances = {};
   for (const line of lines) {
     balances[line.receipt_no] = (balances[line.receipt_no] ?? 0) + line.remaining_classes;
@@ -177,9 +177,7 @@ test('remove-slot removes a free slot and preserves existing charges and holds',
   );
 });
 
-test('remove-slot rejects a receipt with zero free capacity after debits and holds', {
-  todo: 'Trash currently checks only the positive transaction line',
-}, async (t) => {
+test('remove-slot rejects a receipt with zero free capacity after debits and holds', async (t) => {
   const harness = await createWorkerHarness(t);
   const original = seedLine(harness, oldReceipt, 'purchase', 10, 9);
   seedLine(harness, oldReceipt, 'manual', -3, -3);
@@ -194,4 +192,149 @@ test('remove-slot rejects a receipt with zero free capacity after debits and hol
     await harness.success('GET', `/class-usage?transaction_id=${original}`),
     before,
   );
+});
+
+function seedSecondStudent({ database }) {
+  database.exec("INSERT INTO students (id, name) VALUES (2, 'Second Test Student')");
+}
+
+function debitBody(type, amount, extra = {}) {
+  return { student_id: 1, type, total_classes: amount, receipt_no: oldReceipt, ...extra };
+}
+
+function assertRejected(result) {
+  assert.ok(result.status >= 400 && result.status < 500, JSON.stringify(result));
+}
+
+test('manual debits require an owned receipt, whole classes, and unreserved capacity', async (t) => {
+  const harness = await createWorkerHarness(t);
+  seedSecondStudent(harness);
+  seedLine(harness, newReceipt, 'purchase', 10, 10, '2026-02-01', 2);
+  const source = seedLine(harness, oldReceipt, 'purchase', 5, 5);
+  seedUsage(harness, source, 1, 0);
+  seedUsage(harness, source, 2, 0);
+
+  for (const invalid of [
+    debitBody('manual', -4),
+    debitBody('manual', -1.5),
+    debitBody('manual', 0),
+    debitBody('manual', -1, { receipt_no: newReceipt }),
+  ]) {
+    assertRejected(await harness.request('POST', '/class-transactions', invalid));
+  }
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 5 });
+  await harness.success('POST', '/class-transactions', debitBody('manual', -3));
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 2 });
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 2, reserved: 2, available: 0, needs_review: 0, has_monthly_fee: 0,
+  });
+});
+
+test('refund honors an owned receipt first, then takes the FIFO remainder without touching holds', async (t) => {
+  const harness = await createWorkerHarness(t);
+  const source = seedLine(harness, oldReceipt, 'purchase', 4, 4);
+  seedLine(harness, newReceipt, 'purchase', 2, 2, '2026-02-01');
+  seedUsage(harness, source, 1, 0);
+
+  const refund = (amount) => debitBody('refund', amount, { receipt_no: newReceipt });
+  assertRejected(await harness.request('POST', '/class-transactions', refund(-6)));
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 4, [newReceipt]: 2 });
+  await harness.success('POST', '/class-transactions', refund(-3));
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 3, [newReceipt]: 0 });
+});
+
+test('concurrent debits cannot both spend the same unreserved capacity', async (t) => {
+  const harness = await createWorkerHarness(t);
+  const source = seedLine(harness, oldReceipt, 'purchase', 4, 4);
+  seedUsage(harness, source, 1, 0);
+  const results = await Promise.all([
+    harness.request('POST', '/class-transactions', debitBody('manual', -2)),
+    harness.request('POST', '/class-transactions', debitBody('manual', -2)),
+  ]);
+
+  assert.equal(results.filter(({ status }) => status >= 200 && status < 300).length, 1);
+  assert.equal(results.filter(({ status }) => status >= 400 && status < 500).length, 1);
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 2 });
+});
+
+test('transaction edits apply a delta, while receipt rename preserves the entire group and usage', async (t) => {
+  const harness = await createWorkerHarness(t);
+  const source = seedLine(harness, oldReceipt, 'purchase', 10, 8);
+  seedLine(harness, oldReceipt, 'manual', -2, -2);
+  seedUsage(harness, source, 1, 1);
+  seedUsage(harness, source, 2, 1);
+  seedUsage(harness, source, 3, 0);
+  const usagePath = `/class-usage?transaction_id=${source}`;
+  const before = await harness.success('GET', usagePath);
+  const edit = `/class-transactions/${source}`;
+
+  assertRejected(await harness.request('PUT', edit, { total_classes: 4 }));
+  assertRejected(await harness.request('PUT', edit, { receipt_no: newReceipt }));
+  await harness.success('PUT', edit, { total_classes: 9 });
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 5 });
+  await harness.success('POST', '/receipts/edit', {
+    student_id: 1,
+    old_receipt_no: oldReceipt,
+    new_receipt_no: newReceipt,
+    head_id: source,
+    date: '2026-01-01',
+    transaction_no: '',
+    remarks: 'Updated receipt header',
+  });
+  assert.deepEqual(await receiptBalances(harness), { [newReceipt]: 5 });
+  assert.deepEqual(await harness.success('GET', usagePath), before);
+});
+
+test('receipt delete deletes a whole unused group and leaves a group with any usage intact', async (t) => {
+  const harness = await createWorkerHarness(t);
+  const source = seedLine(harness, oldReceipt, 'purchase', 5, 5);
+  seedLine(harness, oldReceipt, 'manual', -2, -2);
+  seedLine(harness, newReceipt, 'purchase', 5, 5);
+  seedLine(harness, newReceipt, 'manual', -2, -2);
+  seedUsage(harness, source, 1, 0);
+
+  assert.equal((await harness.request('DELETE', `/class-transactions/${source}`)).status, 409);
+  const remove = (receipt_no) => harness.request('POST', '/receipts/delete', { student_id: 1, receipt_no });
+  assert.equal((await remove(oldReceipt)).status, 409);
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 3, [newReceipt]: 3 });
+  assert.equal((await remove(newReceipt)).status, 200);
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 3 });
+});
+
+test('a paired transfer settles FIFO debits and the matching receiving credit in one batch', async (t) => {
+  const harness = await createWorkerHarness(t);
+  seedSecondStudent(harness);
+  const source = seedLine(harness, oldReceipt, 'purchase', 4, 4);
+  seedLine(harness, newReceipt, 'purchase', 5, 5, '2026-02-01');
+  const destination = '2026-003';
+  seedLine(harness, destination, 'purchase', 3, 3, '2026-03-01', 2);
+  seedUsage(harness, source, 1, 0);
+  const transfer = debitBody('transfer', -5, {
+    // A transfer honors FIFO even if the client sends a preferred source.
+    receipt_no: newReceipt,
+    to_student_id: 2,
+    to_receipt_no: destination,
+    to_notes: 'Test transfer received',
+  });
+
+  harness.database.exec(`
+    CREATE TRIGGER reject_test_credit BEFORE INSERT ON class_transactions
+    WHEN NEW.student_id = 2 AND NEW.type = 'transfer'
+    BEGIN SELECT RAISE(ABORT, 'Test target credit rejected'); END;
+  `);
+  const loggedError = t.mock.method(console, 'error', () => {});
+  const failed = await harness.request('POST', '/class-transactions', transfer);
+  loggedError.mock.restore();
+  assert.ok(failed.status >= 400, JSON.stringify(failed));
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 4, [newReceipt]: 5 });
+  assert.deepEqual(await receiptBalances(harness, 2), { [destination]: 3 });
+  harness.database.exec('DROP TRIGGER reject_test_credit');
+
+  await harness.success('POST', '/class-transactions', transfer);
+  assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: 1, [newReceipt]: 3 });
+  assert.deepEqual(await receiptBalances(harness, 2), { [destination]: 8 });
+  const rows = await harness.success('GET', '/class-transactions?student_id=2');
+  const credit = rows.find(({ type }) => type === 'transfer');
+  assert.equal(credit.total_classes, 5);
+  assert.equal(credit.notes, 'Test transfer received');
 });

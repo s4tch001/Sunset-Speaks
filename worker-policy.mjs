@@ -61,7 +61,7 @@ export function requiredRemainingPermissions(method, path) {
   if (route === '/class-balances') return policy([], ['view_modify', 'view_remaining']);
   if (route === '/annual-summary') return policy(['view_yearly']);
   if (route === '/receipts') return policy(['view_receipts']);
-  if (route === '/receipts/next' || route === '/receipts/check') return policy(['view_modify']);
+  if (route === '/receipts/next' || route === '/receipts/check' || route === '/receipts/delete') return policy(['view_modify']);
   if (route === '/receipts/edit') return policy([], ['view_modify', 'view_receipts']);
   if (route === '/class-usage' || /^\/class-usage\/\d+$/.test(route)) {
     return verb === 'GET'

@@ -385,6 +385,7 @@ function deriveActionLabel(method, path, body, ok) {
     'DELETE /class-transactions': 'Deleted receipt / classes',
     'POST /class-transactions/remove-slot': 'Removed an unused class',
     'POST /receipts/edit': 'Edited receipt details',
+    'POST /receipts/delete': 'Deleted receipt',
     'POST /class-usage': 'Updated class usage',
     'PUT /class-usage': 'Updated class usage',
     'DELETE /class-usage': 'Deleted class usage',
@@ -1355,7 +1356,7 @@ function classCapacitySql(allStudents = false) {
                 THEN 0 ELSE COALESCE(ct.remaining_classes,0) END AS remaining,
            COUNT(CASE WHEN ct.type!='monthly-fee' AND cu.charged=0 AND cu.schedule_id>0
                       AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0 THEN 1 END) AS reserved,
-           COUNT(CASE WHEN cu.charged=0 AND COALESCE(cu.schedule_id,0)=0 THEN 1 END) AS floating
+           COUNT(CASE WHEN ct.type!='monthly-fee' AND cu.charged=0 AND COALESCE(cu.schedule_id,0)=0 THEN 1 END) AS floating
       FROM class_transactions ct
       LEFT JOIN class_usage cu ON cu.transaction_id=ct.id
       LEFT JOIN schedules s ON s.id=cu.schedule_id
@@ -1366,7 +1367,7 @@ function classCapacitySql(allStudents = false) {
   ), receipt_capacity AS (
     SELECT student_id, receipt_no, MIN(id) AS first_id, MIN(issued_on) AS issued_on,
            MAX(monthly) AS monthly, SUM(remaining) AS remaining, SUM(reserved) AS reserved,
-           MIN(SUM(line_free), MAX(0, SUM(remaining - reserved))) AS free,
+           MIN(SUM(line_free), MAX(0, SUM(remaining - reserved - floating))) AS free,
            (SUM(remaining) < SUM(reserved) OR
              MAX(reserved>0 AND reserved>remaining)) AS needs_review
       FROM line_capacity GROUP BY student_id, receipt_no
@@ -1387,6 +1388,76 @@ async function getStudentReceiptSummaries(env, studentId, newestFirst = false) {
     .bind(studentId)
     .all();
   return results || [];
+}
+
+const monthlyTypes = ['monthly-fee', 'cancel-monthly-fee', 'monthly-fee-payment'];
+function validClassCount(type, value) {
+  if (typeof value !== 'number' && typeof value !== 'string') return false;
+  const count = Number(value);
+  if (!Number.isSafeInteger(count)) return false;
+  if (monthlyTypes.includes(type)) return count === 0;
+  if (type === 'manual' || type === 'transfer') return count !== 0;
+  if (type === 'refund') return count < 0;
+  return ['purchase', 'promo', 'compensation', 'recommendation'].includes(type) && count > 0;
+}
+
+const transactionColumns = `(student_id, receipt_no, type, total_classes, remaining_classes,
+  teacher_id, from_student_id, status, amount, transaction_no, date, due_date,
+  notes, student_name, teacher_name)`;
+
+// Compute the entire split and optional transfer credit in one statement.
+// No debit is written unless the complete request fits. A refund's RMB
+// payment appears only once even when it consumes several receipts.
+function debitStatement(env, body, snap, destination) {
+  const requested = -Number(body.total_classes);
+  const chosen = String(body.receipt_no || '').trim();
+  const manual = body.type === 'manual';
+  const preferred = body.type === 'refund' || manual ? chosen : '';
+  return env.DB.prepare(`${classCapacitySql()},
+    request AS (SELECT ? AS qty, ? AS preferred, ? AS manual,
+                       ? AS target_id, ? AS target_no, ? AS target_input),
+    sources AS (
+      SELECT r.*, SUM(free) OVER () AS total_free,
+             SUM(free) OVER (ORDER BY (receipt_no=preferred) DESC, issued_on, first_id) - free AS prior
+        FROM receipt_capacity r CROSS JOIN request
+       WHERE receipt_no!='' AND free>0 AND (manual=0 OR receipt_no=preferred)
+    ), split AS (
+      SELECT s.student_id, s.receipt_no, prior, -MIN(free, qty-prior) AS debit
+        FROM sources s JOIN student_capacity c USING (student_id) CROSS JOIN request
+       WHERE prior<qty AND total_free>=qty AND c.available>=qty
+         AND (preferred='' OR EXISTS (SELECT 1 FROM receipt_capacity WHERE receipt_no=preferred))
+         AND (target_id=0 OR (EXISTS (SELECT 1 FROM students WHERE id=target_id)
+              AND NOT EXISTS (SELECT 1 FROM class_transactions
+                WHERE receipt_no IN (target_no, target_input) AND receipt_no!='' AND student_id!=target_id)))
+    )
+    INSERT INTO class_transactions ${transactionColumns}
+    SELECT student_id, receipt_no, ?, debit, debit, ?, ?, ?,
+           CASE WHEN prior=0 THEN ? ELSE '' END, ?, ?, ?, ?, ?, ?
+      FROM split
+    UNION ALL
+    SELECT target_id, target_no, 'transfer', qty, qty, 0, ?, '', '', '', ?, '', ?, name, ''
+      FROM request JOIN students ON students.id=target_id
+     WHERE target_id>0 AND EXISTS (SELECT 1 FROM split)
+    RETURNING id, student_id`)
+    .bind(body.student_id, requested, preferred, manual ? 1 : 0,
+      destination?.id || 0, destination?.receipt || '', destination?.input || '',
+      body.type, body.teacher_id || 0, body.from_student_id || 0, body.status || '',
+      body.amount || '', body.transaction_no || '', body.date || '', body.due_date || '',
+      body.notes || '', snap.sn, snap.tn || '', body.student_id, body.date || '',
+      body.to_notes || '');
+}
+
+// A monetary/header edit must never reset remaining_classes. Only a reduction
+// spends capacity. For a funding line, protect its own history and holds too.
+function reductionGuardSql() {
+  return `EXISTS (
+    SELECT 1 FROM line_capacity l JOIN receipt_capacity r USING (student_id, receipt_no)
+      JOIN student_capacity c USING (student_id)
+     WHERE l.id=class_transactions.id AND r.free>=? AND c.available>=?
+       AND (class_transactions.total_classes<0 OR
+            (l.line_free>=? AND class_transactions.total_classes-? >=
+             (SELECT COUNT(*) FROM class_usage WHERE transaction_id=l.id)))
+  )`;
 }
 
 async function studentHasFreeCapacity(env, sid) {
@@ -4223,158 +4294,84 @@ export default {
             ) {
               return err('Source student not found', 404);
             }
-            // Canonical signed convention: remaining_classes mirrors total_classes for every
-            // balance-affecting type (additions are positive; refund / transfer-out / manual
-            // deductions are sent as negative). Monthly fee is unlimited (tracked by status),
-            // cancel-monthly-fee is a marker, and monthly-fee-payment is a recurring payment
-            // record — all three store 0 and never touch the numeric balance.
-            const needsClasses = [
-              'compensation',
-              'promo',
-              'purchase',
-              'recommendation',
-              'refund',
-              'transfer',
-              'manual',
-            ];
-            const tc = Number(total_classes);
-            if (needsClasses.includes(type)) {
-              if (!Number.isFinite(tc))
-                return err('total_classes is required for this type');
-              if (tc === 0) return err('total_classes cannot be zero');
-            }
-            const totalValue = Number.isFinite(tc) ? tc : 0;
-            const remaining = [
-              'monthly-fee',
-              'cancel-monthly-fee',
-              'monthly-fee-payment',
-            ].includes(type)
-              ? 0
-              : totalValue;
-            // Snapshot names so the Yearly Report survives later deletion of the student / teacher.
+            await ensureCapacitySchema(env);
+            const count = total_classes ?? (monthlyTypes.includes(type) ? 0 : null);
+            if (!validClassCount(type, count))
+              return err('Provide a whole number of classes with the correct sign for this transaction');
+            const total = Number(count);
+            const sid = Number(student_id);
+            if (!Number.isSafeInteger(sid) || sid <= 0) return err('Invalid student');
+            if (body.to_student_id != null && !(type === 'transfer' && total < 0))
+              return err('Destination applies only to an outgoing transfer');
             const snap = await env.DB.prepare(
               'SELECT (SELECT name FROM students WHERE id=?) AS sn, (SELECT fullname FROM teachers WHERE id=?) AS tn',
             )
-              .bind(student_id, teacher_id || 0)
+              .bind(sid, teacher_id || 0)
               .first();
-            if (!snap || !snap.sn) return err('Student not found', 404);
-            let targetReceiptNo = String(receipt_no || '').trim();
+            if (!snap?.sn) return err('Student not found', 404);
 
-            // Credits belong to the student's latest issued receipt. The UI may send a
-            // receipt number, but the Worker is authoritative so a stale browser cannot
-            // attach a compensation/promo/recommendation/transfer-in to an older receipt.
-            const isCreditToLatest =
-              ['compensation', 'promo', 'recommendation'].includes(type) ||
-              (type === 'transfer' && totalValue > 0);
-            if (isCreditToLatest) {
-              const latest = await getStudentReceiptSummaries(
-                env,
-                student_id,
-                true,
-              );
-              if (latest.length && latest[0].receipt_no)
-                targetReceiptNo = latest[0].receipt_no;
+            const input = String(receipt_no || '').trim();
+            let destination = null;
+            let statement;
+            if (total < 0) {
+              if (type === 'manual' && !input) return err('Select an existing receipt');
+              if (body.to_student_id != null) {
+                const id = Number(body.to_student_id);
+                if (!Number.isSafeInteger(id) || id <= 0 || id === sid)
+                  return err('Select a different destination student');
+                const latest = await getStudentReceiptSummaries(env, id, true);
+                const targetInput = String(body.to_receipt_no || '').trim();
+                const receipt = latest[0]?.receipt_no || targetInput;
+                if (!receipt) return err('Destination receipt is required');
+                destination = { id, input: targetInput, receipt };
+              }
+              statement = debitStatement(env, body, snap, destination);
+            } else {
+              // Bonuses and incoming transfers attach to the latest issued receipt.
+              const attach = ['compensation', 'promo', 'recommendation', 'transfer'].includes(type);
+              const latest = attach ? await getStudentReceiptSummaries(env, sid, true) : [];
+              const receipt = latest[0]?.receipt_no || input;
+              if (!receipt && total > 0) return err('Receipt number is required');
+              statement = env.DB.prepare(`
+                INSERT INTO class_transactions ${transactionColumns}
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                 WHERE NOT EXISTS (SELECT 1 FROM class_transactions
+                   WHERE receipt_no IN (?, ?) AND receipt_no!=''
+                     AND (student_id!=? OR ? IN ('purchase','monthly-fee')))
+                RETURNING id, student_id`)
+                .bind(sid, receipt, type, total, total, teacher_id || 0, from_student_id || 0,
+                  status || '', amount || '', transaction_no || '', date || '', due_date || '',
+                  notes || '', snap.sn, snap.tn || '', receipt, input, sid, type);
             }
-
-            // A transfer-out is a debit, so consume the oldest receipt first. If that
-            // receipt cannot cover the whole transfer, split the debit across later
-            // receipts in FIFO order. Reserved (scheduled but unreported) classes are
-            // protected and can never be transferred away.
-            if (type === 'transfer' && totalValue < 0) {
-              const requested = Math.abs(totalValue);
-              const sources = await getStudentReceiptSummaries(env, student_id);
-              let available = 0;
-              for (const source of sources) {
-                available += Math.max(
-                  0,
-                  Number(source.remaining || 0) - Number(source.reserved || 0),
-                );
+            const { results } = await statement.all();
+            const ids = results.filter((r) => r.student_id === sid).map((r) => r.id);
+            if (!ids.length && total < 0 && type === 'manual') {
+              const cap = await env.DB.prepare(`${classCapacitySql()}
+                SELECT r.remaining, r.reserved, MIN(r.free,c.available) AS deductible
+                  FROM receipt_capacity r JOIN student_capacity c USING (student_id)
+                 WHERE r.receipt_no=?`)
+                .bind(sid, input)
+                .first();
+              if (!cap) return err('Select an existing receipt for this student', 409);
+              return err(`Receipt ${input} has ${cap.remaining} remaining and ${cap.reserved} reserved. You can deduct at most ${cap.deductible}.`, 409);
+            }
+            if (!ids.length)
+              return err(total < 0
+                ? 'Check the receipt, destination and number of unreserved classes available'
+                : 'Receipt number is already in use', 409);
+            for (const studentId of destination ? [sid, destination.id] : [sid]) {
+              if (total !== 0) {
+                try {
+                  await maybeNotifyLowBalanceForStudent(env, studentId);
+                } catch (e) {}
               }
-              if (available < requested)
-                return err(
-                  'Insufficient unreserved classes for this transfer',
-                  400,
-                );
-
-              let left = requested;
-              const inserts = [];
-              for (const source of sources) {
-                const usable = Math.max(
-                  0,
-                  Number(source.remaining || 0) - Number(source.reserved || 0),
-                );
-                if (!usable || left <= 0) continue;
-                const debit = Math.min(usable, left);
-                inserts.push(
-                  env.DB.prepare(
-                    'INSERT INTO class_transactions (student_id, receipt_no, type, total_classes, remaining_classes, teacher_id, from_student_id, status, amount, transaction_no, date, due_date, notes, student_name, teacher_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                  ).bind(
-                    student_id,
-                    source.receipt_no,
-                    type,
-                    -debit,
-                    -debit,
-                    teacher_id || 0,
-                    from_student_id || 0,
-                    status || '',
-                    amount || '',
-                    transaction_no || '',
-                    date || '',
-                    due_date || '',
-                    notes || '',
-                    snap.sn,
-                    snap.tn || '',
-                  ),
-                );
-                left -= debit;
-              }
-              const inserted = await env.DB.batch(inserts);
-              try {
-                await maybeNotifyLowBalanceForStudent(env, student_id);
-              } catch (e) {}
               await broadcastChange(env, ['admin'], {
                 resource: 'transactions',
                 action: 'reload',
-                scope: { student_id },
+                scope: { student_id: studentId },
               });
-              const ids = (inserted || [])
-                .map((row) => row && row.meta && row.meta.last_row_id)
-                .filter(Boolean);
-              return json({ id: ids[0] || 0, ids });
             }
-            const res = await env.DB.prepare(
-              'INSERT INTO class_transactions (student_id, receipt_no, type, total_classes, remaining_classes, teacher_id, from_student_id, status, amount, transaction_no, date, due_date, notes, student_name, teacher_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            )
-              .bind(
-                student_id,
-                targetReceiptNo,
-                type,
-                totalValue,
-                remaining,
-                teacher_id || 0,
-                from_student_id || 0,
-                status || '',
-                amount || '',
-                transaction_no || '',
-                date || '',
-                due_date || '',
-                notes || '',
-                snap.sn,
-                snap.tn || '',
-              )
-              .run();
-            // Low-balance alert after a balance-affecting modify (same notice as a report ≤5).
-            if (needsClasses.includes(type)) {
-              try {
-                await maybeNotifyLowBalanceForStudent(env, student_id);
-              } catch (e) {}
-            }
-            await broadcastChange(env, ['admin'], {
-              resource: 'transactions',
-              action: 'reload',
-              scope: { student_id },
-            });
-            return json({ id: res.meta.last_row_id });
+            return json({ id: ids[0], ids, credit_id: results.find((r) => r.student_id !== sid)?.id });
           }
         }
 
@@ -4382,50 +4379,41 @@ export default {
         if (txnMatch) {
           if (!isAdmin(auth)) return forbidden();
           const id = parseInt(txnMatch[1]);
+          await ensureCapacitySchema(env);
+          await ensureTxnNameSnapshots(env);
+          const beforeTxn = await env.DB.prepare('SELECT * FROM class_transactions WHERE id=?')
+            .bind(id)
+            .first();
+          if (!beforeTxn) return err('Transaction not found', 404);
           if (method === 'PUT') {
-            await ensureClassTransactionsSchema(env);
             const body = await request.json();
             const {
-              receipt_no,
-              type,
-              total_classes,
-              teacher_id,
-              status,
-              amount,
-              transaction_no,
-              date,
-              notes,
-            } = body;
-            const teacher =
-              Number(teacher_id) > 0
-                ? await resolveTeacherRef(env, teacher_id)
-                : null;
-            if (Number(teacher_id) > 0 && !teacher)
-              return err('Teacher not found', 404);
-            // Snapshot old values for the audit log (Annual Receipt Report edits land here).
-            const beforeTxn = await env.DB.prepare(
-              'SELECT receipt_no, type, total_classes, teacher_id, status, amount, transaction_no, date, notes FROM class_transactions WHERE id=?',
-            )
-              .bind(id)
-              .first();
-            if (!beforeTxn) return err('Transaction not found', 404);
-            await env.DB.prepare(
-              'UPDATE class_transactions SET receipt_no=?, type=?, total_classes=?, teacher_id=?, teacher_name=?, status=?, amount=?, transaction_no=?, date=?, notes=? WHERE id=?',
-            )
-              .bind(
-                receipt_no || '',
-                type || '',
-                total_classes || 0,
-                teacher_id || 0,
-                teacher?.fullname || '',
-                status || '',
-                amount || '',
-                transaction_no || '',
-                date || '',
-                notes || '',
-                id,
-              )
+              receipt_no, type, total_classes, teacher_id, status, amount,
+              transaction_no, date, notes,
+            } = { ...beforeTxn, ...body };
+            if (receipt_no !== beforeTxn.receipt_no || type !== beforeTxn.type ||
+                (body.student_id != null && Number(body.student_id) !== beforeTxn.student_id))
+              return err('Use receipt editing for renames. Student and type cannot be changed.');
+            const delta = Number(total_classes) - beforeTxn.total_classes;
+            if (delta !== 0 && (!validClassCount(type, total_classes) ||
+                Math.sign(total_classes) !== Math.sign(beforeTxn.total_classes)))
+              return err('Invalid class count or transaction direction');
+            const teacher = Number(teacher_id) > 0 ? await resolveTeacherRef(env, teacher_id) : null;
+            if (Number(teacher_id) > 0 && !teacher) return err('Teacher not found', 404);
+            const reduction = Math.max(0, -delta);
+            const edited = await env.DB.prepare(`${classCapacitySql()}
+              UPDATE class_transactions SET total_classes=total_classes+?,
+                     remaining_classes=remaining_classes+?, teacher_id=?, teacher_name=?,
+                     status=?, amount=?, transaction_no=?, date=?, notes=?, updated_at=datetime('now','localtime')
+               WHERE id=? AND student_id=? AND receipt_no=? AND type=? AND total_classes=?
+                 AND (?=0 OR ${reductionGuardSql()})`)
+              .bind(beforeTxn.student_id, delta, delta, teacher_id || 0, teacher?.fullname || '',
+                status || '', amount || '', transaction_no || '', date || '', notes || '',
+                id, beforeTxn.student_id, receipt_no, type, beforeTxn.total_classes,
+                reduction, reduction, reduction, reduction, reduction)
               .run();
+            if (!edited.meta.changes)
+              return err('Transaction changed or not enough unreserved classes', 409);
             const disp = async (r) =>
               r && {
                 receipt_no: r.receipt_no || '',
@@ -4472,19 +4460,17 @@ export default {
             return json({ success: true });
           }
           if (method === 'DELETE') {
-            const used = await env.DB.prepare(
-              'SELECT id FROM class_usage WHERE transaction_id=? LIMIT 1',
-            )
-              .bind(id)
-              .first();
-            if (used)
-              return err(
-                'This transaction has class history and cannot be deleted.',
-                409,
-              );
-            await env.DB.prepare('DELETE FROM class_transactions WHERE id=?')
-              .bind(id)
+            const reduction = Math.max(0, beforeTxn.remaining_classes);
+            const removed = await env.DB.prepare(`${classCapacitySql()}
+              DELETE FROM class_transactions
+               WHERE id=? AND student_id=? AND total_classes=? AND remaining_classes=total_classes
+                 AND NOT EXISTS (SELECT 1 FROM class_usage WHERE transaction_id=class_transactions.id)
+                 AND (?=0 OR ${reductionGuardSql()})`)
+              .bind(beforeTxn.student_id, id, beforeTxn.student_id, beforeTxn.total_classes,
+                reduction, reduction, reduction, reduction, reduction)
               .run();
+            if (!removed.meta.changes)
+              return err('This transaction has class history or is needed for existing reservations.', 409);
             await broadcastChange(env, ['admin'], {
               resource: 'transactions',
               action: 'reload',
@@ -4513,25 +4499,16 @@ export default {
             if (!txn) return err('Transaction not found', 404);
             if (['monthly-fee', 'cancel-monthly-fee'].includes(txn.type))
               return err('This receipt line has no removable classes');
-            const usedRow = await env.DB.prepare(
-              'SELECT COUNT(*) AS c FROM class_usage WHERE transaction_id=?',
-            )
-              .bind(id)
-              .first();
-            const usedCount = usedRow ? usedRow.c : 0;
-            // Only an unattached slot may go: total minus reserved/reported usage rows must be > 0,
-            // and there must be a positive remaining to decrement.
-            if (
-              (txn.total_classes || 0) - usedCount <= 0 ||
-              (txn.remaining_classes || 0) <= 0
-            ) {
-              return err('No unused class to remove on this receipt line');
-            }
-            await env.DB.prepare(
-              "UPDATE class_transactions SET total_classes = total_classes - 1, remaining_classes = remaining_classes - 1, updated_at = datetime('now','localtime') WHERE id=?",
-            )
-              .bind(id)
+            await ensureCapacitySchema(env);
+            const removed = await env.DB.prepare(`${classCapacitySql()}
+              UPDATE class_transactions
+                 SET total_classes=total_classes-1, remaining_classes=remaining_classes-1,
+                     updated_at=datetime('now','localtime')
+               WHERE id=? AND student_id=? AND total_classes>0 AND ${reductionGuardSql()}`)
+              .bind(txn.student_id, id, txn.student_id, 1, 1, 1, 1)
               .run();
+            if (!removed.meta.changes)
+              return err('No unused class to remove on this receipt line', 409);
             const balRow = await env.DB.prepare(
               "SELECT COALESCE(SUM(CASE WHEN type='monthly-fee' THEN 0 ELSE remaining_classes END),0) AS bal FROM class_transactions WHERE student_id=?",
             )
@@ -4561,6 +4538,36 @@ export default {
           }
         }
 
+        // Delete the group in a single write. A line-by-line delete could lose
+        // an adjustment before discovering a later line with class history.
+        if (path === '/receipts/delete' && method === 'POST') {
+          if (!isAdmin(auth)) return forbidden();
+          await ensureCapacitySchema(env);
+          const body = await request.json();
+          const sid = Number(body.student_id);
+          const receipt = String(body.receipt_no || '').trim();
+          if (!Number.isSafeInteger(sid) || sid <= 0 || !receipt)
+            return err('Student and receipt number are required');
+          const deleted = await env.DB.prepare(`${classCapacitySql()}
+            DELETE FROM class_transactions
+             WHERE student_id=? AND receipt_no=?
+               AND NOT EXISTS (
+                 SELECT 1 FROM class_transactions t LEFT JOIN class_usage u ON u.transaction_id=t.id
+                  WHERE t.student_id=? AND t.receipt_no=?
+                    AND (u.id IS NOT NULL OR t.remaining_classes<>t.total_classes))
+               AND NOT EXISTS (
+                 SELECT 1 FROM receipt_capacity r JOIN student_capacity c USING(student_id)
+                  WHERE r.receipt_no=? AND r.remaining>c.available)`)
+            .bind(sid, sid, receipt, sid, receipt, receipt)
+            .run();
+          if (!deleted.meta.changes)
+            return err('Receipt not found, has class history or protects existing reservations', 409);
+          await broadcastChange(env, ['admin'], {
+            resource: 'transactions', action: 'reload', scope: { student_id: sid },
+          });
+          return json({ success: true, deleted: deleted.meta.changes });
+        }
+
         // Edit a receipt's number + header (Transaction Date / Number / Remarks) from the receipt
         // card. receipt_no updates the WHOLE group (keyed by student_id + receipt_no); the header
         // fields update the head txn only. class_usage links by transaction_id (never receipt_no),
@@ -4578,36 +4585,28 @@ export default {
             const transactionNo = (body.transaction_no || '').trim();
             const remarks = (body.remarks || '').trim();
             if (!studentId) return err('student_id is required');
-            // Rename guard: block if the new number is already used by any other receipt.
-            if (newNo && newNo !== oldNo) {
-              const clash = await env.DB.prepare(
-                'SELECT 1 FROM class_transactions WHERE receipt_no=? LIMIT 1',
-              )
-                .bind(newNo)
-                .first();
-              if (clash) return err('Receipt number already in use');
-            }
             const beforeHead = headId
               ? await env.DB.prepare(
-                  'SELECT receipt_no, date, transaction_no, notes FROM class_transactions WHERE id=?',
+                  'SELECT receipt_no, date, transaction_no, notes FROM class_transactions WHERE id=? AND student_id=? AND receipt_no=?',
                 )
-                  .bind(headId)
+                  .bind(headId, studentId, oldNo)
                   .first()
               : null;
-            if (newNo && newNo !== oldNo) {
-              await env.DB.prepare(
-                "UPDATE class_transactions SET receipt_no=?, updated_at=datetime('now','localtime') WHERE student_id=? AND receipt_no=?",
-              )
-                .bind(newNo, studentId, oldNo)
-                .run();
-            }
-            if (headId) {
-              await env.DB.prepare(
-                "UPDATE class_transactions SET date=?, transaction_no=?, notes=?, updated_at=datetime('now','localtime') WHERE id=?",
-              )
-                .bind(date, transactionNo, remarks, headId)
-                .run();
-            }
+            if (headId && !beforeHead) return err('Receipt line not found', 404);
+            const edited = await env.DB.prepare(`
+              UPDATE class_transactions
+                 SET receipt_no=?, date=CASE WHEN id=? THEN ? ELSE date END,
+                     transaction_no=CASE WHEN id=? THEN ? ELSE transaction_no END,
+                     notes=CASE WHEN id=? THEN ? ELSE notes END,
+                     updated_at=datetime('now','localtime')
+               WHERE student_id=? AND receipt_no=?
+                 AND (?=0 OR EXISTS (SELECT 1 FROM class_transactions WHERE id=? AND student_id=? AND receipt_no=?))
+                 AND (?=? OR NOT EXISTS (SELECT 1 FROM class_transactions WHERE receipt_no=?))`)
+              .bind(newNo || oldNo, headId, date, headId, transactionNo, headId, remarks,
+                studentId, oldNo, headId, headId, studentId, oldNo,
+                newNo || oldNo, oldNo, newNo || oldNo)
+              .run();
+            if (!edited.meta.changes) return err('Receipt not found or number already in use', 409);
             const diff = diffLogFields(
               {
                 receipt_no: (beforeHead && beforeHead.receipt_no) || oldNo,
@@ -5354,21 +5353,29 @@ export default {
               pages,
               remarks,
             } = await request.json();
-            if (!transaction_id) return err('transaction_id is required');
-            const res = await env.DB.prepare(
-              'INSERT INTO class_usage (transaction_id, schedule_id, date, time, duration, materials, pages, remarks) VALUES (?,?,?,?,?,?,?,?)',
-            )
-              .bind(
-                transaction_id,
-                schedule_id || 0,
-                date || '',
-                time || '',
-                duration || '',
-                materials || '',
-                pages || '',
-                remarks || '',
-              )
+            await ensureCapacitySchema(env);
+            const scheduleId = Number(schedule_id ?? 0);
+            if (!Number.isSafeInteger(scheduleId) || scheduleId < 0)
+              return err('Invalid schedule');
+            const line = await env.DB.prepare('SELECT student_id FROM class_transactions WHERE id=?')
+              .bind(transaction_id || 0)
+              .first();
+            if (!line) return err('Receipt line not found', 404);
+            const res = await env.DB.prepare(`${classCapacitySql()}
+              INSERT INTO class_usage (transaction_id, schedule_id, date, time, duration, materials, pages, remarks, charged)
+              SELECT l.id, ?, ?, ?, ?, ?, ?, ?, 0
+                FROM line_capacity l JOIN receipt_capacity r USING (student_id, receipt_no)
+                JOIN student_capacity c USING (student_id)
+               WHERE l.id=? AND (l.monthly OR (l.line_free>=1 AND r.free>=1 AND c.available>=1))
+                 AND (?=0 OR EXISTS (
+                   SELECT 1 FROM schedules s WHERE s.id=? AND s.student_id=l.student_id
+                     AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
+                     AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id)
+                     AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)))`)
+              .bind(line.student_id, scheduleId, date || '', time || '', duration || '',
+                materials || '', pages || '', remarks || '', transaction_id, scheduleId, scheduleId)
               .run();
+            if (!res.meta.changes) return err('Schedule or receipt slot is unavailable', 409);
             logMeta.fields = await classUsageLogFields(
               env,
               transaction_id,

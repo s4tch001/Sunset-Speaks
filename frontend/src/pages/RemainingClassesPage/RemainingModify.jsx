@@ -184,9 +184,9 @@ export default function RemainingModify() {
         }
         return;
       } else if (type === 'manual') {
-        const classes = parseInt(f.classes);
+        const classes = Number(f.classes);
         if (!f.studentId) return toast('Please select a student.');
-        if (!classes || classes < 1) return toast('Number of classes must be at least 1.');
+        if (!Number.isSafeInteger(classes) || classes < 1) return toast('Number of classes must be a positive whole number.');
         if (!f.receipt.trim()) return toast('Please choose or create a receipt number.');
         if (!isValidReceiptNo(f.receipt)) return toast('Receipt no. must be in the format YYYY-### (e.g. 2026-001).');
         const sid = f.studentId;
@@ -194,10 +194,10 @@ export default function RemainingModify() {
         payload = { ...payload, student_id: sid, total_classes: signed, receipt_no: f.receipt.trim(), notes: f.note.trim() || (f.direction === 'subtract' ? 'Manual deduction' : '') };
       } else if (type === 'compensation' || type === 'promo') {
         // Multiple students can each receive the same free classes (one txn each).
-        const classes = parseInt(f.classes);
+        const classes = Number(f.classes);
         const list = (f.studentList || []).filter((s) => Number(s?.id) > 0 && String(s?.name || '').trim());
         if (!list.length) return toast('Please select at least one student.');
-        if (!classes || classes < 1) return toast('Additional classes must be at least 1.');
+        if (!Number.isSafeInteger(classes) || classes < 1) return toast('Additional classes must be a positive whole number.');
         let ok = 0;
         for (const student of list) {
           const sid = Number(student.id);
@@ -219,36 +219,36 @@ export default function RemainingModify() {
         }
         return;
       } else if (type === 'recommendation') {
-        const classes = parseInt(f.classes);
+        const classes = Number(f.classes);
         if (!f.studentId) return toast('Please select a student.');
-        if (!classes || classes < 1) return toast('Additional classes must be at least 1.');
+        if (!Number.isSafeInteger(classes) || classes < 1) return toast('Additional classes must be a positive whole number.');
         const sid = f.studentId;
         const receiptNo = await resolveAttachReceipt(sid);
         payload = { ...payload, student_id: sid, total_classes: classes, receipt_no: receiptNo, notes: f.note.trim() };
       } else if (type === 'purchase') {
-        const pkg = parseInt(f.pkg);
+        const pkg = Number(f.pkg);
         if (!f.studentId) return toast('Please select a student.');
         if (!f.receipt.trim()) return toast('Please choose or create a receipt number.');
         if (!isValidReceiptNo(f.receipt)) return toast('Receipt no. must be in the format YYYY-### (e.g. 2026-001).');
         if (await isReceiptTaken(f.receipt)) return toast('Receipt no. is already used. Generate or type a new one.');
-        if (!pkg || pkg < 1) return toast('Package must be at least 1 class.');
+        if (!Number.isSafeInteger(pkg) || pkg < 1) return toast('Package must be a positive whole number.');
         if (!f.date) return toast('Please enter a date.');
         const sid = f.studentId;
         payload = { ...payload, student_id: sid, receipt_no: f.receipt.trim(), total_classes: pkg, teacher_id: 0, status: f.status, amount: f.amount.trim(), transaction_no: f.transaction.trim(), date: f.date, notes: f.remarks.trim() };
       } else if (type === 'refund') {
-        const classes = parseInt(f.classes);
+        const classes = Number(f.classes);
         if (!f.studentId) return toast('Please select a student.');
-        if (!classes || classes < 1) return toast('Classes to refund must be at least 1.');
+        if (!Number.isSafeInteger(classes) || classes < 1) return toast('Classes to refund must be a positive whole number.');
         if (!f.date) return toast('Please enter a date.');
         const sid = f.studentId;
         const receiptNo = await resolveAttachReceipt(sid);
         payload = { ...payload, student_id: sid, total_classes: -classes, receipt_no: receiptNo, date: f.date, amount: f.amount.trim(), notes: f.note.trim() || 'Refund' };
       } else if (type === 'transfer') {
-        const classes = parseInt(f.classes);
+        const classes = Number(f.classes);
         if (!f.fromStudentId) return toast('Please select the source student.');
         if (!f.toStudentId) return toast('Please select the destination student.');
         if (f.fromStudentId === f.toStudentId) return toast('Source and destination must be different.');
-        if (!classes || classes < 1) return toast('Classes to transfer must be at least 1.');
+        if (!Number.isSafeInteger(classes) || classes < 1) return toast('Classes to transfer must be a positive whole number.');
         const fromId = f.fromStudentId;
         const toId = f.toStudentId;
         const bal = await apiFetch('/class-balances?student_id=' + fromId);
@@ -260,8 +260,7 @@ export default function RemainingModify() {
         const fromReceipt = await resolveAttachReceipt(fromId);
         const toReceipt = await resolveAttachReceipt(toId);
         const d = today();
-        await apiFetch('/class-transactions', 'POST', { student_id: fromId, type: 'transfer', total_classes: -classes, receipt_no: fromReceipt, date: d, notes: 'Transferred to ' + f.toStudent });
-        await apiFetch('/class-transactions', 'POST', { student_id: toId, type: 'transfer', total_classes: classes, from_student_id: fromId, receipt_no: toReceipt, date: d, notes: 'Transferred from ' + f.fromStudent });
+        await apiFetch('/class-transactions', 'POST', { student_id: fromId, type: 'transfer', total_classes: -classes, receipt_no: fromReceipt, date: d, notes: 'Transferred to ' + f.toStudent, to_student_id: toId, to_receipt_no: toReceipt, to_notes: 'Transferred from ' + f.fromStudent });
         toast(`Transferred ${classes} class(es) from "${f.fromStudent}" to "${f.toStudent}".`);
         clearForm();
         afterSuccess();

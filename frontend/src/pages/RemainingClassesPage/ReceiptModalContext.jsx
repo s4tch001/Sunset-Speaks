@@ -215,18 +215,13 @@ function ReceiptList({ desc, refreshKey, teachers, toast, confirm, notifyChanged
     const ok = await confirm({
       title: 'Delete this receipt?',
       lines: [{ label: 'Receipt No.', value: receiptNo || '(no receipt)' }],
-      message: 'All transactions and usage records under this receipt will be removed. This cannot be undone.',
+      message: 'Transactions under this receipt will be removed. Receipts with protected usage or transfer history cannot be deleted. This cannot be undone.',
       okText: 'Delete',
       danger: true,
     });
     if (!ok) return;
     try {
-      const all = await apiFetch('/class-transactions?student_id=' + desc.studentId);
-      const key = (receiptNo || '').trim();
-      const targets = Array.isArray(all) ? all.filter((t) => (t.receipt_no || '').trim() === key) : [];
-      for (const t of targets) {
-        await apiFetch('/class-transactions/' + t.id, 'DELETE');
-      }
+      await apiFetch('/receipts/delete', 'POST', { student_id: desc.studentId, receipt_no: (receiptNo || '').trim() });
       toast('Receipt deleted');
       notifyChanged();
       load();
