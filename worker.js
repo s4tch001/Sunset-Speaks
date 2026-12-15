@@ -1170,89 +1170,50 @@ async function maybeNotifyLowBalanceForStudent(env, studentId) {
   }
 }
 
-// A class is only deducted from a receipt once its report is filed (the class was held).
-// Idempotent via class_usage.charged so report edits don't double-charge.
-async function chargeClassForSchedule(env, scheduleId) {
-  if (!scheduleId) return;
-  await ensureClassUsageChargedColumn(env);
-  let usage = await env.DB.prepare(
-    'SELECT id, transaction_id FROM class_usage WHERE schedule_id=? AND charged=0 LIMIT 1',
-  )
-    .bind(scheduleId)
-    .first();
-  if (!usage) {
-    // No open reservation. If the schedule was never reserved at all (e.g. it was booked
-    // while the student had 0 balance, then a package was bought afterwards — "schedule
-    // before receipt"), reserve one now against the new balance so this class is tracked
-    // and deducted. Guard on "no usage at all" so an already-charged class isn't re-charged.
-    const any = await env.DB.prepare(
-      'SELECT id FROM class_usage WHERE schedule_id=? LIMIT 1',
+// These statements run *before* the guarded report insert in the same D1
+// transaction. A duplicate POST, historical report or carried charge cannot
+// satisfy this predicate. Never let a retry mutate a legacy receipt.
+function reportChargeStatements(env, sid, scheduleId, teacherId) {
+  const fresh = `EXISTS (SELECT 1 FROM schedules s JOIN students st ON st.id=s.student_id
+    WHERE s.id=? AND s.student_id=? AND s.teacher_id=? AND s.trial=0 AND s.cancelled=0
+      AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)
+      AND NOT EXISTS (SELECT 1 FROM pending_class_charges WHERE schedule_id=s.id)
+      AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id AND charged=1))`;
+  const args = [scheduleId, sid, teacherId];
+  // Legacy receipt lines may hold more bookings than their signed balance.
+  // Keep the earliest backed holds even when a later class reports first.
+  const releaseExcess = env.DB.prepare(`${classCapacitySql()},
+    holds AS (
+      SELECT u.id, l.remaining-l.floating AS line_left, r.remaining AS receipt_left, c.balance,
+             ROW_NUMBER() OVER (PARTITION BY l.id ORDER BY s.date,s.timeslot,s.id) AS on_line,
+             ROW_NUMBER() OVER (PARTITION BY l.receipt_no ORDER BY s.date,s.timeslot,s.id) AS on_receipt,
+             ROW_NUMBER() OVER (ORDER BY s.date,s.timeslot,s.id) AS overall
+        FROM class_usage u JOIN line_capacity l ON l.id=u.transaction_id
+        JOIN receipt_capacity r USING (student_id,receipt_no)
+        JOIN student_capacity c USING (student_id)
+        JOIN schedules s ON s.id=u.schedule_id
+       WHERE u.charged=0 AND l.type!='monthly-fee' AND s.trial=0 AND s.cancelled=0
+         AND c.has_monthly_fee=0
     )
-      .bind(scheduleId)
-      .first();
-    if (!any) {
-      await ensureScheduleTrialColumn(env); // schedules.student_id
-      const sched = await env.DB.prepare(
-        'SELECT student, student_id, date, timeslot, trial, cancelled FROM schedules WHERE id=?',
-      )
-        .bind(scheduleId)
-        .first();
-      if (sched && !sched.trial && !sched.cancelled) {
-        const ref = await resolveStudentRef(env, sched.student_id);
-        const ok =
-          ref &&
-          (await reserveClassForSchedule(env, scheduleId, ref.id));
-        if (ok) {
-          usage = await env.DB.prepare(
-            'SELECT id, transaction_id FROM class_usage WHERE schedule_id=? AND charged=0 LIMIT 1',
-          )
-            .bind(scheduleId)
-            .first();
-        }
-      }
-    }
-  }
-  if (!usage || !usage.transaction_id) return;
-  const txn = await env.DB.prepare(
-    'SELECT id, student_id, type FROM class_transactions WHERE id=?',
-  )
-    .bind(usage.transaction_id)
-    .first();
-  if (!txn) return;
-  // Monthly fee is unlimited — mark the class settled but never deduct.
-  if (txn.type === 'monthly-fee') {
-    await env.DB.prepare('UPDATE class_usage SET charged=1 WHERE id=?')
-      .bind(usage.id)
-      .run();
-    return;
-  }
-  await env.DB.prepare(
-    "UPDATE class_transactions SET remaining_classes = remaining_classes - 1, updated_at = datetime('now','localtime') WHERE id=?",
-  )
-    .bind(txn.id)
-    .run();
-  await env.DB.prepare('UPDATE class_usage SET charged=1 WHERE id=?')
-    .bind(usage.id)
-    .run();
-  const balRow = await env.DB.prepare(
-    "SELECT COALESCE(SUM(remaining_classes),0) AS bal FROM class_transactions WHERE student_id=? AND type != 'monthly-fee'",
-  )
-    .bind(txn.student_id)
-    .first();
-  const newBalance = balRow ? balRow.bal : 0;
-  // Each report charges exactly one class, so the balance steps down through
-  // 5,4,3,2,1,0 one at a time — notify at every step (0 is the final notify).
-  if (newBalance >= 0 && newBalance <= 5) {
-    const sName = await env.DB.prepare('SELECT name FROM students WHERE id=?')
-      .bind(txn.student_id)
-      .first();
-    await notifyLowBalanceCrossing(
-      env,
-      (sName && sName.name) || 'Student',
-      txn.student_id,
-      newBalance,
-    );
-  }
+    DELETE FROM class_usage WHERE schedule_id=? AND charged=0 AND ${fresh}
+      AND transaction_id NOT IN (SELECT id FROM line_capacity WHERE type='monthly-fee')
+      AND id NOT IN (SELECT id FROM holds
+        WHERE on_line<=line_left AND on_receipt<=receipt_left AND overall<=balance)`)
+    .bind(sid,scheduleId,...args);
+  // If there was no hold, try the current FIFO capacity after protecting
+  // other bookings. Otherwise the report will create a pending charge.
+  const fallback = reservationStatement(env, sid, { scheduleId, teacherId });
+  const debit = env.DB.prepare(`UPDATE class_transactions SET remaining_classes=remaining_classes-1,
+      updated_at=datetime('now','localtime')
+    WHERE student_id=? AND type!='monthly-fee' AND remaining_classes>0 AND ${fresh}
+      AND id=(SELECT transaction_id FROM class_usage WHERE schedule_id=? AND charged=0 ORDER BY id LIMIT 1)`)
+    .bind(sid,...args,scheduleId);
+  const mark = env.DB.prepare(`UPDATE class_usage SET charged=1
+    WHERE id=(SELECT id FROM class_usage WHERE schedule_id=? AND charged=0 ORDER BY id LIMIT 1)
+      AND ${fresh} AND (changes()=1 OR transaction_id IN (
+        SELECT id FROM class_transactions WHERE student_id=? AND type='monthly-fee'))`)
+    .bind(scheduleId,...args,sid);
+  return [releaseExcess, fallback, debit, mark];
 }
 
 async function ensureScheduleTrialColumn(env) {
@@ -1484,36 +1445,64 @@ function allocationSql(queue) {
 
 // Only fill missing links. Existing holds never move to accommodate an earlier
 // copy. Reports without a link are historical records, not implied new debt.
-function reserveWaiting(env, sid, afterChange = false, reassignedId = null) {
+function reserveWaiting(env, sid, { afterChange = false, reassignedId, settle = false } = {}) {
   const queue = `SELECT s.id AS schedule_id, s.date, s.timeslot AS time,
-      ROW_NUMBER() OVER (ORDER BY s.date,s.timeslot,s.id) AS rn
-    FROM schedules s
+      p.id IS NOT NULL AS pending,
+      ROW_NUMBER() OVER (ORDER BY p.id IS NULL, COALESCE(p.class_date,s.date),s.timeslot,s.id) AS rn
+    FROM schedules s LEFT JOIN pending_class_charges p ON p.schedule_id=s.id
     WHERE s.student_id=? AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
       ${afterChange ? 'AND changes()>0' : ''}
       ${reassignedId ? `AND EXISTS (SELECT 1 FROM schedules edited
         WHERE edited.id=? AND edited.student_id=s.student_id AND edited.trial=0 AND edited.cancelled=0)` : ''}
       AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id)
-      AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)`;
+      AND ((p.id IS NULL AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id))
+        ${settle ? "OR (p.status='pending' AND p.student_id=s.student_id)" : ''})`;
+  // Monthly enrollment covers open slots only. Historic pending charges
+  // require actual numeric capacity and always rank ahead of open schedules.
   return env.DB.prepare(`${allocationSql(queue)}
     INSERT INTO class_usage (transaction_id, schedule_id, date, time, charged)
-    SELECT COALESCE(m.id,a.transaction_id), w.schedule_id, w.date, w.time, 0
+    SELECT COALESCE(m.id,a.transaction_id), w.schedule_id, w.date, w.time, w.pending
       FROM waiting w LEFT JOIN allocations a ON a.schedule_id=w.schedule_id
-      CROSS JOIN (SELECT MIN(id) AS id FROM line_capacity WHERE monthly) m
+      LEFT JOIN (SELECT MIN(id) AS id FROM line_capacity WHERE monthly) m ON w.pending=0
      WHERE (m.id IS NOT NULL OR a.transaction_id IS NOT NULL)
      ORDER BY w.rn RETURNING schedule_id`)
     .bind(sid, sid, ...(reassignedId ? [reassignedId] : []));
 }
 
-// Refill released slots before a concurrent request can spend them.
+// Pending rows cannot have usage outside this transaction. Link new charges,
+// deduct their grouped totals, then close exactly those rows in one batch.
+function settlementStatements(env, sid, afterChange = true) {
+  return [
+    reserveWaiting(env, sid, { afterChange, settle: true }),
+    env.DB.prepare(`UPDATE class_transactions SET remaining_classes=remaining_classes-paid.qty,
+         updated_at=datetime('now','localtime')
+       FROM (SELECT u.transaction_id, COUNT(*) AS qty
+         FROM pending_class_charges p JOIN class_usage u ON u.schedule_id=p.schedule_id
+         WHERE p.student_id=? AND p.status='pending' AND u.charged=1
+         GROUP BY u.transaction_id) paid
+       WHERE class_transactions.id=paid.transaction_id AND class_transactions.student_id=?`)
+      .bind(sid,sid),
+    env.DB.prepare(`UPDATE pending_class_charges SET status='settled',
+         settled_transaction_id=u.transaction_id, settled_at=datetime('now')
+       FROM class_usage u WHERE pending_class_charges.schedule_id=u.schedule_id
+         AND student_id=? AND status='pending' AND u.charged=1`).bind(sid),
+  ];
+}
+
 async function applyCredit(env, statement, sid) {
   if (!sid) return statement.run();
-  const [result] = await env.DB.batch([statement, reserveWaiting(env, sid, true)]);
+  const [result] = await env.DB.batch([statement, ...settlementStatements(env, sid)]);
   return result;
 }
 
 // Check capacity and claim the slot in one SQLite write. Use the live schedule
 // as the source of identity/date/time, including on the report-time fallback.
-function reservationStatement(env, sid, scheduleId = null) {
+function reservationStatement(env, sid, report = null) {
+  const guard = report
+    ? `s.id=? AND s.teacher_id=?
+       AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)
+       AND NOT EXISTS (SELECT 1 FROM pending_class_charges WHERE schedule_id=s.id)`
+    : 's.id=last_insert_rowid() AND changes()=1';
   return env.DB.prepare(`${classCapacitySql()}
     INSERT INTO class_usage (transaction_id, schedule_id, date, time, charged)
     SELECT l.id, s.id, s.date, s.timeslot, 0
@@ -1521,19 +1510,13 @@ function reservationStatement(env, sid, scheduleId = null) {
       JOIN receipt_capacity r USING (student_id, receipt_no)
       JOIN student_capacity c USING (student_id)
       JOIN schedules s ON s.student_id=l.student_id
-      WHERE s.id=${scheduleId == null ? 'last_insert_rowid() AND changes()=1' : '?'}
+      JOIN students st ON st.id=s.student_id
+      WHERE ${guard}
         AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
         AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id)
         AND (l.monthly OR (c.available>=1 AND r.free>=1 AND l.line_free>=1))
       ORDER BY l.monthly DESC, r.issued_on, r.first_id, l.id LIMIT 1`)
-    .bind(...(scheduleId == null ? [sid] : [sid, scheduleId]));
-}
-
-async function reserveClassForSchedule(env, scheduleId, sid) {
-  if (!Number(sid)) return false;
-  await ensureCapacitySchema(env);
-  const result = await reservationStatement(env, sid, scheduleId).run();
-  return result.meta.changes === 1;
+    .bind(sid, ...(report ? [report.scheduleId, report.teacherId] : []));
 }
 
 // Refund once, then remove the charge or hold in the same D1 transaction as
@@ -1546,12 +1529,13 @@ async function releaseSchedule(env, id, sid, reason = null) {
         SELECT transaction_id FROM class_usage WHERE schedule_id=? AND charged=1 ORDER BY id LIMIT 1
       )`).bind(id),
     env.DB.prepare('DELETE FROM class_usage WHERE schedule_id=?').bind(id),
+    env.DB.prepare("UPDATE pending_class_charges SET status='cancelled' WHERE schedule_id=?").bind(id),
     env.DB.prepare('DELETE FROM report_drafts WHERE schedule_id=?').bind(id),
     reason === null
       ? env.DB.prepare('DELETE FROM schedules WHERE id=?').bind(id)
       : env.DB.prepare('UPDATE schedules SET cancelled=1, cancel_reason=? WHERE id=?').bind(reason, id),
   ];
-  if (sid) statements.push(reserveWaiting(env, sid));
+  if (sid) statements.push(...settlementStatements(env, sid));
   await env.DB.batch(statements);
 }
 
@@ -1635,6 +1619,7 @@ const MASTER_BACKUP_TABLES = [
   'admin_permissions',
   'class_transactions',
   'class_usage',
+  'pending_class_charges',
 ];
 const DATE_RANGE_BACKUP_TABLES = ['schedules', 'reports', 'report_drafts'];
 const BACKUP_TABLES = [...MASTER_BACKUP_TABLES, ...DATE_RANGE_BACKUP_TABLES];
@@ -1654,6 +1639,7 @@ const DEV_CLEARABLE_TABLES = [
   'report_drafts',
   'class_transactions',
   'class_usage',
+  'pending_class_charges',
   'notifications',
   'logs',
   'sessions',
@@ -1667,6 +1653,7 @@ const DEV_TABLE_LABELS = {
   report_drafts: 'Report Drafts',
   class_transactions: 'Class Transactions (Receipts)',
   class_usage: 'Class Usage',
+  pending_class_charges: 'Pending Class Charges',
   notifications: 'Notifications',
   logs: 'Activity Logs',
   sessions: 'Sessions (Logins)',
@@ -1717,6 +1704,17 @@ async function ensureClassTransactionsSchema(env) {
     env.DB.prepare(
       "CREATE TABLE IF NOT EXISTS notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT NOT NULL, type TEXT DEFAULT 'info', student_name TEXT DEFAULT '', read INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now','localtime')))",
     ),
+    // Only newly filed reports can create debt. Never infer pending charges
+    // from legacy reports without a receipt link.
+    env.DB.prepare(`CREATE TABLE IF NOT EXISTS pending_class_charges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL, schedule_id INTEGER NOT NULL UNIQUE,
+      report_id INTEGER NOT NULL, class_date TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','settled','cancelled')),
+      settled_transaction_id INTEGER, settled_at TEXT
+    )`),
+    env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_pending_student_status ON pending_class_charges(student_id,status,class_date)'),
     // Rows-read optimization: class_transactions / class_usage / notifications had no indexes,
     // so /class-balances, /class-transactions?student_id, /receipts and unread-count all did
     // full table scans. These are created right after the tables in the same batch.
@@ -3345,6 +3343,9 @@ function getInsertValuesByColumn(statement) {
 
 async function deleteConflictingRestoreRow(env, insert) {
   const row = getInsertValuesByColumn(insert.statement);
+  if (insert.tableName === 'pending_class_charges' && row.schedule_id != null) {
+    await env.DB.prepare('DELETE FROM pending_class_charges WHERE schedule_id=?').bind(row.schedule_id).run();
+  }
   if (row.id != null) {
     await env.DB.prepare(
       `DELETE FROM ${quoteSqlIdentifier(insert.tableName)} WHERE id=?`,
@@ -3386,7 +3387,10 @@ async function restoreD1SqlDump(env, sqlInput) {
   }
   // Make sure every backup table exists before restoring (handles restoring into a DB where a
   // newer feature's table — receipts, permissions — was never created yet).
-  await ensureClassTransactionsSchema(env); // class_transactions, class_usage, notifications
+  await ensureCapacitySchema(env);
+  await ensureTxnNameSnapshots(env);
+  await ensureStudentSchema(env);
+  await ensureReportSchema(env);
   await ensurePermissionsSchema(env); // admin_permissions
   await ensureReportDraftSchema(env); // report_drafts
   const generatedAt = new Date();
@@ -4671,7 +4675,9 @@ export default {
             SELECT s.id, s.name, s.status, COALESCE(c.balance,0) AS balance,
                    COALESCE(c.has_monthly_fee,0) AS has_monthly_fee,
                    COALESCE(c.reserved,0) AS reserved, COALESCE(c.available,0) AS available,
-                   COALESCE(c.needs_review,0) AS needs_review
+                   COALESCE(c.needs_review,0) AS needs_review,
+                   (SELECT COUNT(*) FROM pending_class_charges p
+                     WHERE p.student_id=s.id AND p.status='pending') AS pending_charges
               FROM students s LEFT JOIN student_capacity c ON c.student_id=s.id`;
           const params = [];
           if (studentId > 0) {
@@ -4705,6 +4711,7 @@ export default {
                WHERE COALESCE(c.has_monthly_fee,0)=0
                  AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
                  AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)
+                 AND NOT EXISTS (SELECT 1 FROM pending_class_charges WHERE schedule_id=s.id)
                  AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id AND charged=1)
             ), ranked AS (
               SELECT *, ROW_NUMBER() OVER (PARTITION BY student_id, funded
@@ -5385,6 +5392,7 @@ export default {
                    SELECT 1 FROM schedules s WHERE s.id=? AND s.student_id=l.student_id
                      AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
                      AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id)
+                     AND NOT EXISTS (SELECT 1 FROM pending_class_charges WHERE schedule_id=s.id)
                      AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)))`)
               .bind(line.student_id, scheduleId, date || '', time || '', duration || '',
                 materials || '', pages || '', remarks || '', transaction_id, scheduleId, scheduleId)
@@ -5696,21 +5704,26 @@ export default {
                    WHERE id!=? AND date=? AND timeslot=? AND (teacher_id=? OR (student_id=? AND student_id>0)))
                  AND (?=0 OR (
                    NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=? AND charged=1)
+                   AND NOT EXISTS (SELECT 1 FROM pending_class_charges WHERE schedule_id=?)
                    AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=?)))`)
               .bind(teacher_id, date, timeslot, studentName, sid, note || '', isTrial ? 1 : 0,
                 id, prevSched.student_id, prevSched.trial, id, date, timeslot, teacher_id, sid,
-                changed ? 1 : 0, id, id);
+                changed ? 1 : 0, id, id, id);
             const statements = [edit];
             if (changed) {
               statements.push(env.DB.prepare(
                 'DELETE FROM class_usage WHERE changes()=1 AND schedule_id=? AND charged=0',
               ).bind(id));
-              if (prevSched.student_id) statements.push(reserveWaiting(env, prevSched.student_id, true));
-              if (sid && !isTrial) statements.push(reserveWaiting(env, sid, false, id));
+              if (prevSched.student_id) statements.push(...settlementStatements(env, prevSched.student_id));
+              if (sid && !isTrial) statements.push(reserveWaiting(env, sid, { reassignedId: id }));
             } else {
               statements.push(env.DB.prepare(
                 'UPDATE class_usage SET date=?,time=? WHERE changes()=1 AND schedule_id=?',
               ).bind(date, timeslot, id));
+              statements.push(env.DB.prepare(`UPDATE pending_class_charges SET class_date=?
+                WHERE schedule_id=? AND status='pending'
+                  AND EXISTS (SELECT 1 FROM schedules WHERE id=? AND date=? AND student_id=?)`)
+                .bind(date,id,id,date,sid));
             }
             const [edited] = await env.DB.batch(statements);
             if (!edited.meta.changes)
@@ -5920,6 +5933,8 @@ export default {
                 env.DB.prepare(`DELETE FROM report_drafts WHERE schedule_id=? AND EXISTS (${eligible})`).bind(s.id,...args),
                 env.DB.prepare(`UPDATE class_usage SET date=? WHERE schedule_id=? AND EXISTS (${eligible})`)
                   .bind(destDate,s.id,...args),
+                env.DB.prepare(`UPDATE pending_class_charges SET class_date=?
+                  WHERE schedule_id=? AND status='pending' AND EXISTS (${eligible})`).bind(destDate,s.id,...args),
                 env.DB.prepare(`UPDATE schedules SET date=?,pending_notified=0 WHERE id=? AND EXISTS (${eligible})`)
                   .bind(destDate,s.id,...args),
               ] : [
@@ -5929,7 +5944,7 @@ export default {
               ];
               const mutation = statements.length - 1;
               if (!s.trial) {
-                statements.push(reserveWaiting(env, sid, true));
+                statements.push(reserveWaiting(env, sid, { afterChange: true }));
                 if (move) statements.push(env.DB.prepare('SELECT 1 FROM class_usage WHERE schedule_id=?').bind(s.id));
               }
               const result = await env.DB.batch(statements);
@@ -6056,52 +6071,68 @@ export default {
               );
               if (!ownsSchedule) return forbidden();
             }
-            // A cancelled class already counts as reported — never file/charge it.
-            await ensureScheduleTrialColumn(env);
-            // Pull the class details once (cancel-check + the audit log's class info).
-            const schedRow = await env.DB.prepare(
-              'SELECT cancelled, timeslot, date, student, trial FROM schedules WHERE id=?',
-            )
-              .bind(schedule_id)
-              .first();
-            if (schedRow && schedRow.cancelled) {
-              return err(
-                'This class was cancelled and cannot be reported.',
-                409,
-              );
-            }
-            const submitted_at = new Date().toISOString();
-            const res = await env.DB.prepare(
-              'INSERT INTO reports (schedule_id, teacher_id, content, absent, images, date, submitted_at, link, book, pages, class_duration, absent_reason, absent_other, tracker_remarks) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            )
-              .bind(
-                schedule_id,
-                teacher_id,
-                content || '',
-                absent ? 1 : 0,
-                JSON.stringify(sanitizeReportImages(images)),
-                date,
-                submitted_at,
-                sanitizeStoredLink(link),
-                book || '',
-                pages || '',
-                class_duration || '',
-                absent ? absent_reason || '' : '',
-                absent && absent_reason === 'Other' ? absent_other || '' : '',
-                tracker_remarks || (absent ? '50' : '100'),
-              )
-              .run();
+            await ensureCapacitySchema(env);
             await ensureReportDraftSchema(env);
-            await env.DB.prepare(
-              'DELETE FROM report_drafts WHERE schedule_id=? AND teacher_id=?',
-            )
-              .bind(schedule_id, teacher_id)
-              .run();
-            // The class is held now — deduct it from the reserved receipt (once).
-            try {
-              await chargeClassForSchedule(env, schedule_id);
-            } catch (e) {}
-            const reportId = res.meta.last_row_id;
+            const schedRow = await env.DB.prepare(
+              'SELECT student_id, teacher_id, cancelled, timeslot, date, student, trial FROM schedules WHERE id=?',
+            ).bind(schedule_id).first();
+            if (!schedRow) return err('Schedule not found', 404);
+            if (schedRow.cancelled) return err('This class was cancelled and cannot be reported.', 409);
+            if (Number(teacher_id) !== schedRow.teacher_id) return err('Schedule teacher changed', 409);
+            const sid = schedRow.student_id;
+            const submitted_at = new Date().toISOString();
+            const charges = sid && !schedRow.trial
+              ? reportChargeStatements(env, sid, schedule_id, teacher_id)
+              : [];
+            const insert = env.DB.prepare(`
+              INSERT INTO reports (schedule_id, teacher_id, content, absent, images, date, submitted_at,
+                link, book, pages, class_duration, absent_reason, absent_other, tracker_remarks)
+              SELECT s.id, s.teacher_id, ?,?,?,?,?,?,?,?,?,?,?,?
+                FROM schedules s WHERE s.id=? AND s.teacher_id=? AND s.student_id=?
+                  AND s.trial=? AND s.cancelled=0
+                  AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)`)
+              .bind(content || '', absent ? 1 : 0, JSON.stringify(sanitizeReportImages(images)),
+                date || schedRow.date, submitted_at, sanitizeStoredLink(link), book || '', pages || '',
+                class_duration || '', absent ? absent_reason || '' : '',
+                absent && absent_reason === 'Other' ? absent_other || '' : '',
+                tracker_remarks || (absent ? '50' : '100'), schedule_id, teacher_id, sid, schedRow.trial);
+            const batch = await env.DB.batch([
+              ...charges,
+              // A retried POST must leave a subsequent edit draft alone.
+              env.DB.prepare(`DELETE FROM report_drafts WHERE schedule_id=? AND teacher_id=?
+                AND EXISTS (SELECT 1 FROM schedules s WHERE s.id=? AND s.teacher_id=?
+                  AND s.student_id=? AND s.trial=? AND s.cancelled=0
+                  AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id))`)
+                .bind(schedule_id,teacher_id,schedule_id,teacher_id,sid,schedRow.trial),
+              insert,
+              env.DB.prepare(`INSERT INTO pending_class_charges (student_id,schedule_id,report_id,class_date)
+                SELECT s.student_id,s.id,last_insert_rowid(),s.date
+                  FROM schedules s JOIN students st ON st.id=s.student_id
+                 WHERE changes()=1 AND s.id=? AND s.trial=0 AND s.cancelled=0
+                   AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id)
+                ON CONFLICT(schedule_id) DO UPDATE SET report_id=excluded.report_id
+                 WHERE pending_class_charges.student_id=excluded.student_id
+                   AND pending_class_charges.status='pending'`)
+                .bind(schedule_id),
+              env.DB.prepare(`SELECT r.id,r.submitted_at,p.status='pending' AS pending
+                FROM reports r LEFT JOIN pending_class_charges p ON p.schedule_id=r.schedule_id
+                JOIN schedules s ON s.id=r.schedule_id
+                WHERE r.schedule_id=? AND s.cancelled=0 AND s.teacher_id=?
+                ORDER BY r.id DESC LIMIT 1`).bind(schedule_id,teacher_id),
+            ]);
+            const filed = batch.at(-1).results[0];
+            if (!filed) return err('Schedule changed before this report was filed', 409);
+            const reportId = filed.id;
+            const pending = !!filed.pending;
+            if (!batch[charges.length + 1].meta.changes) {
+              logMeta.skip = true;
+              return json({ id: reportId, submitted_at: filed.submitted_at, pending });
+            }
+            if (charges.length && batch[2].meta.changes) {
+              try {
+                await maybeNotifyLowBalanceForStudent(env, sid);
+              } catch (e) {}
+            }
             await broadcastChange(env, syncAudience(teacher_id), {
               resource: 'reports',
               action: 'upsert',
@@ -6150,7 +6181,7 @@ export default {
                 tracker_remarks,
               },
             });
-            return json({ id: reportId, submitted_at });
+            return json({ id: reportId, submitted_at, pending });
           }
         }
 
