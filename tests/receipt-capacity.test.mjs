@@ -14,7 +14,7 @@ function seedLine({ database }, receiptNo, type, total, remaining, date = '2026-
   return result.lastInsertRowid;
 }
 
-function seedUsage({ database }, transactionId, day, charged) {
+function seedUsage({ database }, transactionId, day, charged, { reported = Boolean(charged) } = {}) {
   const date = `2026-02-${String(day).padStart(2, '0')}`;
   const { lastInsertRowid: scheduleId } = database.prepare(`
     INSERT INTO schedules (teacher_id, student_id, student, date, timeslot)
@@ -24,7 +24,7 @@ function seedUsage({ database }, transactionId, day, charged) {
     INSERT INTO class_usage (transaction_id, schedule_id, date, time, charged)
     VALUES (?, ?, ?, '14:00 - 14:25', ?)
   `).run(transactionId, scheduleId, date, charged);
-  if (charged) {
+  if (reported) {
     database.prepare(`
       INSERT INTO reports (teacher_id, schedule_id, date) VALUES (1, ?, ?)
     `).run(scheduleId, date);
@@ -53,6 +53,13 @@ async function receiptBalances(harness) {
   return balances;
 }
 
+async function studentCapacity(harness) {
+  const rows = await harness.success('GET', '/class-balances?student_id=1');
+  assert.equal(rows.length, 1);
+  const { balance, reserved, available, needs_review, has_monthly_fee } = rows[0];
+  return { balance, reserved, available, needs_review, has_monthly_fee };
+}
+
 test('the Worker harness exercises authentication and rolls back a failed D1 batch', async (t) => {
   const harness = await createWorkerHarness(t);
   assert.equal(
@@ -75,7 +82,13 @@ test('booking uses a later receipt after 16 charges and a signed 3-class debit o
   for (let day = 1; day <= 16; day += 1) seedUsage(harness, original, day, 1);
   const before = await harness.success('GET', `/class-usage?transaction_id=${original}`);
 
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 7, reserved: 0, available: 7, needs_review: 1, has_monthly_fee: 0,
+  });
   assert.equal((await book(harness, 1)).transaction_id, renewal);
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 7, reserved: 1, available: 6, needs_review: 1, has_monthly_fee: 0,
+  });
   assert.deepEqual(await receiptBalances(harness), { [oldReceipt]: -3, [newReceipt]: 10 });
   assert.deepEqual(
     await harness.success('GET', `/class-usage?transaction_id=${original}`),
@@ -83,9 +96,7 @@ test('booking uses a later receipt after 16 charges and a signed 3-class debit o
   );
 });
 
-test('booking uses only seven FIFO slots on a 10-class receipt with a 3-class debit', {
-  todo: 'Reservations currently ignore the signed receipt balance when choosing a transaction',
-}, async (t) => {
+test('booking uses only seven FIFO slots on a 10-class receipt with a 3-class debit', async (t) => {
   const harness = await createWorkerHarness(t);
   const original = seedLine(harness, oldReceipt, 'purchase', 10, 10);
   seedLine(harness, oldReceipt, 'manual', -3, -3);
@@ -94,12 +105,13 @@ test('booking uses only seven FIFO slots on a 10-class receipt with a 3-class de
   for (let day = 1; day <= 7; day += 1) {
     assert.equal((await book(harness, day)).transaction_id, original);
   }
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 17, reserved: 7, available: 10, needs_review: 0, has_monthly_fee: 0,
+  });
   assert.equal((await book(harness, 8)).transaction_id, renewal);
 });
 
-test('booking preserves existing excess reservations and uses another receipt', {
-  todo: 'Reservations currently ignore the signed receipt balance when choosing a transaction',
-}, async (t) => {
+test('booking preserves existing excess reservations and uses another receipt', async (t) => {
   const harness = await createWorkerHarness(t);
   const original = seedLine(harness, oldReceipt, 'purchase', 10, 10);
   seedLine(harness, oldReceipt, 'manual', -3, -3);
@@ -107,11 +119,46 @@ test('booking preserves existing excess reservations and uses another receipt', 
   for (let day = 1; day <= 8; day += 1) seedUsage(harness, original, day, 0);
   const before = await harness.success('GET', `/class-usage?transaction_id=${original}`);
 
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 17, reserved: 8, available: 9, needs_review: 1, has_monthly_fee: 0,
+  });
   assert.equal((await book(harness, 1)).transaction_id, renewal);
   assert.deepEqual(
     await harness.success('GET', `/class-usage?transaction_id=${original}`),
     before,
   );
+});
+
+test('charged usage without a report does not consume an additional reservation', async (t) => {
+  const harness = await createWorkerHarness(t);
+  const line = seedLine(harness, oldReceipt, 'purchase', 2, 1);
+  seedUsage(harness, line, 1, 1, { reported: false });
+
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 1, reserved: 0, available: 1, needs_review: 0, has_monthly_fee: 0,
+  });
+  assert.equal((await book(harness, 1)).transaction_id, line);
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 1, reserved: 1, available: 0, needs_review: 0, has_monthly_fee: 0,
+  });
+});
+
+test('active monthly fee permits booking without consuming numeric package capacity', async (t) => {
+  const harness = await createWorkerHarness(t);
+  const monthlyReceipt = '2026-003';
+  const monthly = seedLine(harness, monthlyReceipt, 'monthly-fee', 0, 0);
+  harness.database.prepare("UPDATE class_transactions SET status = 'active' WHERE id = ?").run(monthly);
+
+  assert.equal((await book(harness, 1)).transaction_id, monthly);
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 0, reserved: 0, available: 0, needs_review: 0, has_monthly_fee: 1,
+  });
+
+  seedLine(harness, oldReceipt, 'purchase', 4, 4);
+  assert.equal((await book(harness, 2)).transaction_id, monthly);
+  assert.deepEqual(await studentCapacity(harness), {
+    balance: 4, reserved: 0, available: 4, needs_review: 0, has_monthly_fee: 1,
+  });
 });
 
 test('remove-slot removes a free slot and preserves existing charges and holds', async (t) => {

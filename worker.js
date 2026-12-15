@@ -1200,13 +1200,7 @@ async function chargeClassForSchedule(env, scheduleId) {
         const ref = await resolveStudentRef(env, sched.student_id);
         const ok =
           ref &&
-          (await reserveClassForSchedule(
-            env,
-            scheduleId,
-            ref.id,
-            sched.date,
-            sched.timeslot,
-          ));
+          (await reserveClassForSchedule(env, scheduleId, ref.id));
         if (ok) {
           usage = await env.DB.prepare(
             'SELECT id, transaction_id FROM class_usage WHERE schedule_id=? AND charged=0 LIMIT 1',
@@ -1341,105 +1335,92 @@ function receiptIssueDateSql(alias) {
   return `COALESCE(NULLIF(${alias}.date,''), NULLIF(substr(${alias}.created_at,1,10),''), '9999-12-31')`;
 }
 
-// One row per receipt for a student. `remaining` is the receipt-level balance;
-// `reserved` is scheduled but not-yet-reported usage, which cannot be transferred
-// away. Setting newestFirst selects the latest issued receipt first.
+// A receipt can contain positive funding lines and separate signed adjustments.
+// Aggregate usage *before* summing balances so a line is counted exactly once.
+// A moved class can be charged even without a report. Floating entries occupy
+// physical slots but aren't scheduled holds. Never rewrite a legacy discrepancy.
+async function ensureCapacitySchema(env) {
+  await ensureClassUsageChargedColumn(env);
+  await ensureScheduleTrialColumn(env);
+}
+
+// Shared by reads and conditional writes. The default scope binds one student ID.
+// The all-student variant powers list endpoints without per-student queries.
+function classCapacitySql(allStudents = false) {
+  return `WITH ledger AS (
+    SELECT ct.id, ct.student_id, ct.receipt_no, ct.type,
+           ${receiptIssueDateSql('ct')} AS issued_on,
+           (ct.type='monthly-fee' AND ct.status='active') AS monthly,
+           CASE WHEN ct.type IN ('monthly-fee','monthly-fee-payment','cancel-monthly-fee')
+                THEN 0 ELSE COALESCE(ct.remaining_classes,0) END AS remaining,
+           COUNT(CASE WHEN ct.type!='monthly-fee' AND cu.charged=0 AND cu.schedule_id>0
+                      AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0 THEN 1 END) AS reserved,
+           COUNT(CASE WHEN cu.charged=0 AND COALESCE(cu.schedule_id,0)=0 THEN 1 END) AS floating
+      FROM class_transactions ct
+      LEFT JOIN class_usage cu ON cu.transaction_id=ct.id
+      LEFT JOIN schedules s ON s.id=cu.schedule_id
+      WHERE ct.type!='cancel-monthly-fee' ${allStudents ? '' : 'AND ct.student_id=?'}
+      GROUP BY ct.id
+  ), line_capacity AS (
+    SELECT *, MAX(0, remaining - reserved - floating) AS line_free FROM ledger
+  ), receipt_capacity AS (
+    SELECT student_id, receipt_no, MIN(id) AS first_id, MIN(issued_on) AS issued_on,
+           MAX(monthly) AS monthly, SUM(remaining) AS remaining, SUM(reserved) AS reserved,
+           MIN(SUM(line_free), MAX(0, SUM(remaining - reserved))) AS free,
+           (SUM(remaining) < SUM(reserved) OR
+             MAX(reserved>0 AND reserved>remaining)) AS needs_review
+      FROM line_capacity GROUP BY student_id, receipt_no
+  ), student_capacity AS (
+    SELECT student_id, MAX(monthly) AS has_monthly_fee, SUM(remaining) AS balance,
+           SUM(reserved) AS reserved, MAX(needs_review) AS needs_review,
+           MIN(SUM(free), MAX(0, SUM(remaining - reserved))) AS available
+      FROM receipt_capacity GROUP BY student_id
+  )`;
+}
+
 async function getStudentReceiptSummaries(env, studentId, newestFirst = false) {
-  const issueDate = receiptIssueDateSql('ct');
+  await ensureCapacitySchema(env);
   const direction = newestFirst ? 'DESC' : 'ASC';
-  const { results } = await env.DB.prepare(
-    'SELECT ct.receipt_no AS receipt_no, MIN(' +
-      issueDate +
-      ') AS issued_on,' +
-      " COALESCE(SUM(CASE WHEN ct.type='monthly-fee' THEN 0 ELSE ct.remaining_classes END),0) AS remaining," +
-      ' (SELECT COUNT(*) FROM class_usage cu' +
-      '  JOIN class_transactions rct ON rct.id=cu.transaction_id' +
-      '  LEFT JOIN (SELECT schedule_id, MAX(id) rid FROM reports GROUP BY schedule_id) lr ON lr.schedule_id=cu.schedule_id' +
-      '  WHERE rct.student_id=ct.student_id AND rct.receipt_no=ct.receipt_no' +
-      '    AND cu.schedule_id<>0 AND lr.rid IS NULL) AS reserved' +
-      ' FROM class_transactions ct' +
-      " WHERE ct.student_id=? AND NULLIF(ct.receipt_no,'') IS NOT NULL AND ct.type<>'cancel-monthly-fee'" +
-      ' GROUP BY ct.receipt_no' +
-      ' ORDER BY issued_on ' +
-      direction +
-      ', MIN(ct.id) ' +
-      direction,
-  )
+  const { results } = await env.DB.prepare(`${classCapacitySql()}
+    SELECT * FROM receipt_capacity WHERE receipt_no!=''
+    ORDER BY issued_on ${direction}, first_id ${direction}`)
     .bind(studentId)
     .all();
   return results || [];
 }
 
-// Free capacity = remaining (paid − held) minus open (booked, unheld) reservations.
 async function studentHasFreeCapacity(env, sid) {
   if (!sid) return { exists: false, free: false };
-  const mf = await env.DB.prepare(
-    "SELECT id FROM class_transactions WHERE student_id=? AND type='monthly-fee' AND status='active' LIMIT 1",
-  )
+  await ensureCapacitySchema(env);
+  const cap = await env.DB.prepare(`${classCapacitySql()}
+    SELECT available, has_monthly_fee FROM student_capacity`)
     .bind(sid)
     .first();
-  if (mf) return { exists: true, free: true };
-  const bal = await env.DB.prepare(
-    "SELECT COALESCE(SUM(remaining_classes),0) AS b FROM class_transactions WHERE student_id=? AND type != 'monthly-fee'",
-  )
-    .bind(sid)
-    .first();
-  const remaining = bal ? bal.b : 0;
-  const res = await env.DB.prepare(
-    'SELECT COUNT(*) AS c FROM class_usage cu JOIN class_transactions ct ON ct.id=cu.transaction_id LEFT JOIN (SELECT schedule_id, MAX(id) rid FROM reports GROUP BY schedule_id) lr ON lr.schedule_id=cu.schedule_id WHERE ct.student_id=? AND cu.schedule_id<>0 AND lr.rid IS NULL',
-  )
-    .bind(sid)
-    .first();
-  const reserved = res ? res.c : 0;
-  return { exists: true, free: remaining - reserved > 0 };
+  return { exists: true, free: !!cap && (!!cap.has_monthly_fee || cap.available >= 1) };
 }
 
-// Reserve one class slot for a schedule (charged=0). Best-effort: returns false if the
-// student isn't found or has no free capacity. For package-based students, receipts are
-// consumed FIFO: the oldest issued receipt is used completely before a newer receipt.
-// Monthly fee reserves without limit.
-async function reserveClassForSchedule(env, scheduleId, sid, date, timeslot) {
-  await ensureClassUsageChargedColumn(env);
+// Check capacity and claim the slot in one SQLite write. Use the live schedule
+// as the source of identity/date/time, including on the report-time fallback.
+function reservationStatement(env, sid, scheduleId) {
+  return env.DB.prepare(`${classCapacitySql()}
+    INSERT INTO class_usage (transaction_id, schedule_id, date, time, charged)
+    SELECT l.id, s.id, s.date, s.timeslot, 0
+      FROM line_capacity l
+      JOIN receipt_capacity r USING (student_id, receipt_no)
+      JOIN student_capacity c USING (student_id)
+      JOIN schedules s ON s.student_id=l.student_id
+      WHERE s.id=? AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
+        AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id)
+        AND (l.monthly OR (c.available>=1 AND r.free>=1 AND l.line_free>=1))
+      ORDER BY l.monthly DESC, r.issued_on, r.first_id, l.id LIMIT 1`)
+    .bind(sid, scheduleId);
+}
+
+async function reserveClassForSchedule(env, scheduleId, sid) {
   if (!Number(sid)) return false;
-  let reserveTxnId = 0;
-  const mf = await env.DB.prepare(
-    "SELECT id FROM class_transactions WHERE student_id=? AND type='monthly-fee' AND status='active' LIMIT 1",
-  )
-    .bind(sid)
-    .first();
-  if (mf) {
-    reserveTxnId = mf.id;
-  } else {
-    const receiptIssueDate = receiptIssueDateSql('c2');
-    const txnsRes = await env.DB.prepare(
-      'SELECT ct.id, ct.remaining_classes,' +
-        ' (SELECT COUNT(*) FROM class_usage cu LEFT JOIN (SELECT schedule_id, MAX(id) rid FROM reports GROUP BY schedule_id) lr ON lr.schedule_id=cu.schedule_id WHERE cu.transaction_id=ct.id AND lr.rid IS NULL) AS reserved' +
-        ' FROM class_transactions ct' +
-        " WHERE ct.student_id=? AND ct.type!='monthly-fee' AND ct.remaining_classes>0" +
-        // A receipt can have several transaction rows (package, bonus, transfer, etc.).
-        // Sort all its usable rows by that receipt's earliest issued date, then use the
-        // row id only as a deterministic tie-breaker within the same receipt.
-        ' ORDER BY (SELECT MIN(' +
-        receiptIssueDate +
-        ')' +
-        '           FROM class_transactions c2 WHERE c2.student_id=ct.student_id AND c2.receipt_no=ct.receipt_no) ASC, ct.id ASC',
-    )
-      .bind(sid)
-      .all();
-    for (const t of txnsRes.results || []) {
-      if (t.remaining_classes - t.reserved > 0) {
-        reserveTxnId = t.id;
-        break;
-      }
-    }
-  }
-  if (!reserveTxnId) return false;
-  await env.DB.prepare(
-    'INSERT INTO class_usage (transaction_id, schedule_id, date, time, charged) VALUES (?,?,?,?,?)',
-  )
-    .bind(reserveTxnId, scheduleId, date || '', timeslot || '', 0)
-    .run();
-  return true;
+  await ensureCapacitySchema(env);
+  const result = await reservationStatement(env, sid, scheduleId).run();
+  return result.meta.changes === 1;
 }
 
 // Drop a schedule's reservation; if it was already charged (report filed), refund the class
@@ -4661,23 +4642,25 @@ export default {
         // ── CLASS BALANCES ───────────────────────────────────────────────────────
         if (path === '/class-balances' && method === 'GET') {
           if (!isAdmin(auth)) return forbidden();
-          await ensureClassTransactionsSchema(env);
+          await ensureCapacitySchema(env);
           await ensureStudentSchema(env);
           const search = String(url.searchParams.get('search') || '').trim();
           const studentId = Number(url.searchParams.get('student_id')) || 0;
-          // Canonical balance: sum every transaction's signed remaining_classes except monthly-fee
-          // (refund / transfer-out / manual deductions are stored negative, so they reduce the total).
-          let query =
-            "SELECT s.id, s.name, s.status, COALESCE(SUM(CASE WHEN ct.type = 'monthly-fee' THEN 0 ELSE ct.remaining_classes END), 0) AS balance, MAX(CASE WHEN ct.type = 'monthly-fee' AND ct.status = 'active' THEN 1 ELSE 0 END) AS has_monthly_fee FROM students s LEFT JOIN class_transactions ct ON s.id = ct.student_id";
+          let query = `${classCapacitySql(!(studentId > 0))}
+            SELECT s.id, s.name, s.status, COALESCE(c.balance,0) AS balance,
+                   COALESCE(c.has_monthly_fee,0) AS has_monthly_fee,
+                   COALESCE(c.reserved,0) AS reserved, COALESCE(c.available,0) AS available,
+                   COALESCE(c.needs_review,0) AS needs_review
+              FROM students s LEFT JOIN student_capacity c ON c.student_id=s.id`;
           const params = [];
           if (studentId > 0) {
             query += ' WHERE s.id=?';
-            params.push(studentId);
+            params.push(studentId, studentId);
           } else if (search) {
             query += ' WHERE s.name LIKE ?';
             params.push(`%${search}%`);
           }
-          query += ' GROUP BY s.id ORDER BY s.name';
+          query += ' ORDER BY s.name';
           const { results } = await env.DB.prepare(query)
             .bind(...params)
             .all();
@@ -5634,13 +5617,7 @@ export default {
               .run();
             const scheduleId = res.meta.last_row_id;
             if (!isTrial && ref)
-              await reserveClassForSchedule(
-                env,
-                scheduleId,
-                ref.id,
-                date,
-                timeslot,
-              );
+              await reserveClassForSchedule(env, scheduleId, ref.id);
             const schedRow = {
               id: scheduleId,
               teacher_id,
@@ -5718,7 +5695,7 @@ export default {
             // (teacher reflects automatically via the live join). Refunds if the old one was charged.
             await unreserveSchedule(env, id);
             if (!isTrial && ref)
-              await reserveClassForSchedule(env, id, ref.id, date, timeslot);
+              await reserveClassForSchedule(env, id, ref.id);
             const aud = syncAudience(teacher_id);
             if (
               prevSched &&
@@ -5971,8 +5948,6 @@ export default {
                   env,
                   destId,
                   sid,
-                  destDate,
-                  s.timeslot,
                 );
                 if (!reserved) overLimit = true;
               }
@@ -5981,8 +5956,6 @@ export default {
                 env,
                 destId,
                 sid,
-                destDate,
-                s.timeslot,
               );
               if (!reserved) overLimit = true;
             }
