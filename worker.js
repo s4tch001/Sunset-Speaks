@@ -1460,19 +1460,60 @@ function reductionGuardSql() {
   )`;
 }
 
-async function studentHasFreeCapacity(env, sid) {
-  if (!sid) return { exists: false, free: false };
-  await ensureCapacitySchema(env);
-  const cap = await env.DB.prepare(`${classCapacitySql()}
-    SELECT available, has_monthly_fee FROM student_capacity`)
-    .bind(sid)
-    .first();
-  return { exists: true, free: !!cap && (!!cap.has_monthly_fee || cap.available >= 1) };
+// Map a chronological queue onto FIFO receipt lines without expanding a package
+// into one SQL row per class. A line can supply only its receipt's remaining
+// share, and the student's signed capacity also caps the complete allocation.
+function allocationSql(queue) {
+  return `${classCapacitySql()},
+    waiting AS (${queue}),
+    slices AS (
+      SELECT l.id, r.issued_on, r.first_id, l.line_free, r.free, c.available,
+             SUM(l.line_free) OVER (PARTITION BY l.receipt_no ORDER BY l.id)-l.line_free AS prior
+        FROM line_capacity l JOIN receipt_capacity r USING (student_id, receipt_no)
+        JOIN student_capacity c USING (student_id)
+       WHERE l.line_free>0 AND r.free>0
+    ), ranges AS (
+      SELECT id, available, MIN(line_free,free-prior) AS qty,
+             SUM(MIN(line_free,free-prior)) OVER (ORDER BY issued_on, first_id, id) AS last_slot
+        FROM slices WHERE free>prior
+    ), allocations AS (
+      SELECT w.*, f.id AS transaction_id FROM waiting w
+        JOIN ranges f ON w.rn>f.last_slot-f.qty AND w.rn<=MIN(f.last_slot,f.available)
+    )`;
+}
+
+// Only fill missing links. Existing holds never move to accommodate an earlier
+// copy. Reports without a link are historical records, not implied new debt.
+function reserveWaiting(env, sid, afterChange = false, reassignedId = null) {
+  const queue = `SELECT s.id AS schedule_id, s.date, s.timeslot AS time,
+      ROW_NUMBER() OVER (ORDER BY s.date,s.timeslot,s.id) AS rn
+    FROM schedules s
+    WHERE s.student_id=? AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
+      ${afterChange ? 'AND changes()>0' : ''}
+      ${reassignedId ? `AND EXISTS (SELECT 1 FROM schedules edited
+        WHERE edited.id=? AND edited.student_id=s.student_id AND edited.trial=0 AND edited.cancelled=0)` : ''}
+      AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id)
+      AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)`;
+  return env.DB.prepare(`${allocationSql(queue)}
+    INSERT INTO class_usage (transaction_id, schedule_id, date, time, charged)
+    SELECT COALESCE(m.id,a.transaction_id), w.schedule_id, w.date, w.time, 0
+      FROM waiting w LEFT JOIN allocations a ON a.schedule_id=w.schedule_id
+      CROSS JOIN (SELECT MIN(id) AS id FROM line_capacity WHERE monthly) m
+     WHERE (m.id IS NOT NULL OR a.transaction_id IS NOT NULL)
+     ORDER BY w.rn RETURNING schedule_id`)
+    .bind(sid, sid, ...(reassignedId ? [reassignedId] : []));
+}
+
+// Refill released slots before a concurrent request can spend them.
+async function applyCredit(env, statement, sid) {
+  if (!sid) return statement.run();
+  const [result] = await env.DB.batch([statement, reserveWaiting(env, sid, true)]);
+  return result;
 }
 
 // Check capacity and claim the slot in one SQLite write. Use the live schedule
 // as the source of identity/date/time, including on the report-time fallback.
-function reservationStatement(env, sid, scheduleId) {
+function reservationStatement(env, sid, scheduleId = null) {
   return env.DB.prepare(`${classCapacitySql()}
     INSERT INTO class_usage (transaction_id, schedule_id, date, time, charged)
     SELECT l.id, s.id, s.date, s.timeslot, 0
@@ -1480,11 +1521,12 @@ function reservationStatement(env, sid, scheduleId) {
       JOIN receipt_capacity r USING (student_id, receipt_no)
       JOIN student_capacity c USING (student_id)
       JOIN schedules s ON s.student_id=l.student_id
-      WHERE s.id=? AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
+      WHERE s.id=${scheduleId == null ? 'last_insert_rowid() AND changes()=1' : '?'}
+        AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
         AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id)
         AND (l.monthly OR (c.available>=1 AND r.free>=1 AND l.line_free>=1))
       ORDER BY l.monthly DESC, r.issued_on, r.first_id, l.id LIMIT 1`)
-    .bind(sid, scheduleId);
+    .bind(...(scheduleId == null ? [sid] : [sid, scheduleId]));
 }
 
 async function reserveClassForSchedule(env, scheduleId, sid) {
@@ -1494,46 +1536,23 @@ async function reserveClassForSchedule(env, scheduleId, sid) {
   return result.meta.changes === 1;
 }
 
-// Drop a schedule's reservation; if it was already charged (report filed), refund the class
-// so the receipt slot goes back to blank/available.
-async function unreserveSchedule(env, scheduleId) {
-  await ensureClassUsageChargedColumn(env);
-  const usage = await env.DB.prepare(
-    'SELECT id, transaction_id, charged FROM class_usage WHERE schedule_id=? LIMIT 1',
-  )
-    .bind(scheduleId)
-    .first();
-  if (!usage) return;
-  if (usage.charged && usage.transaction_id) {
-    const txn = await env.DB.prepare(
-      'SELECT type FROM class_transactions WHERE id=?',
-    )
-      .bind(usage.transaction_id)
-      .first();
-    if (txn && txn.type !== 'monthly-fee') {
-      await env.DB.prepare(
-        'UPDATE class_transactions SET remaining_classes = remaining_classes + 1 WHERE id=?',
-      )
-        .bind(usage.transaction_id)
-        .run();
-    }
-  }
-  await env.DB.prepare('DELETE FROM class_usage WHERE schedule_id=?')
-    .bind(scheduleId)
-    .run();
-}
-
-// Move a schedule's reservation to another schedule, PRESERVING its charged state so the
-// student's remaining_classes never changes (no refund + re-reserve). Returns true if a
-// reservation row was carried over. Used by Move so a moved class keeps its consumption.
-async function carryUsageToSchedule(env, sourceId, destId, date, time) {
-  await ensureClassUsageChargedColumn(env);
-  const res = await env.DB.prepare(
-    'UPDATE class_usage SET schedule_id=?, date=?, time=? WHERE schedule_id=?',
-  )
-    .bind(destId, date || '', time || '', sourceId)
-    .run();
-  return !!(res && res.meta && res.meta.changes);
+// Refund once, then remove the charge or hold in the same D1 transaction as
+// cancellation/deletion. A repeated request finds no usage left to refund.
+async function releaseSchedule(env, id, sid, reason = null) {
+  await ensureCapacitySchema(env);
+  const statements = [
+    env.DB.prepare(`UPDATE class_transactions SET remaining_classes=remaining_classes+1
+      WHERE type!='monthly-fee' AND id=(
+        SELECT transaction_id FROM class_usage WHERE schedule_id=? AND charged=1 ORDER BY id LIMIT 1
+      )`).bind(id),
+    env.DB.prepare('DELETE FROM class_usage WHERE schedule_id=?').bind(id),
+    env.DB.prepare('DELETE FROM report_drafts WHERE schedule_id=?').bind(id),
+    reason === null
+      ? env.DB.prepare('DELETE FROM schedules WHERE id=?').bind(id)
+      : env.DB.prepare('UPDATE schedules SET cancelled=1, cancel_reason=? WHERE id=?').bind(reason, id),
+  ];
+  if (sid) statements.push(reserveWaiting(env, sid));
+  await env.DB.batch(statements);
 }
 
 async function broadcastNotif(env, audiences, data) {
@@ -4343,7 +4362,8 @@ export default {
                   status || '', amount || '', transaction_no || '', date || '', due_date || '',
                   notes || '', snap.sn, snap.tn || '', receipt, input, sid, type);
             }
-            const { results } = await statement.all();
+            const creditStudent = destination?.id || (total > 0 || type === 'monthly-fee' ? sid : 0);
+            const { results } = await applyCredit(env, statement, creditStudent);
             const ids = results.filter((r) => r.student_id === sid).map((r) => r.id);
             if (!ids.length && total < 0 && type === 'manual') {
               const cap = await env.DB.prepare(`${classCapacitySql()}
@@ -4401,7 +4421,7 @@ export default {
             const teacher = Number(teacher_id) > 0 ? await resolveTeacherRef(env, teacher_id) : null;
             if (Number(teacher_id) > 0 && !teacher) return err('Teacher not found', 404);
             const reduction = Math.max(0, -delta);
-            const edited = await env.DB.prepare(`${classCapacitySql()}
+            const edit = env.DB.prepare(`${classCapacitySql()}
               UPDATE class_transactions SET total_classes=total_classes+?,
                      remaining_classes=remaining_classes+?, teacher_id=?, teacher_name=?,
                      status=?, amount=?, transaction_no=?, date=?, notes=?, updated_at=datetime('now','localtime')
@@ -4410,8 +4430,9 @@ export default {
               .bind(beforeTxn.student_id, delta, delta, teacher_id || 0, teacher?.fullname || '',
                 status || '', amount || '', transaction_no || '', date || '', notes || '',
                 id, beforeTxn.student_id, receipt_no, type, beforeTxn.total_classes,
-                reduction, reduction, reduction, reduction, reduction)
-              .run();
+                reduction, reduction, reduction, reduction, reduction);
+            const edited = await applyCredit(env, edit,
+              delta > 0 || (type === 'monthly-fee' && status === 'active') ? beforeTxn.student_id : 0);
             if (!edited.meta.changes)
               return err('Transaction changed or not enough unreserved classes', 409);
             const disp = async (r) =>
@@ -4461,14 +4482,15 @@ export default {
           }
           if (method === 'DELETE') {
             const reduction = Math.max(0, beforeTxn.remaining_classes);
-            const removed = await env.DB.prepare(`${classCapacitySql()}
+            const removal = env.DB.prepare(`${classCapacitySql()}
               DELETE FROM class_transactions
                WHERE id=? AND student_id=? AND total_classes=? AND remaining_classes=total_classes
                  AND NOT EXISTS (SELECT 1 FROM class_usage WHERE transaction_id=class_transactions.id)
                  AND (?=0 OR ${reductionGuardSql()})`)
               .bind(beforeTxn.student_id, id, beforeTxn.student_id, beforeTxn.total_classes,
-                reduction, reduction, reduction, reduction, reduction)
-              .run();
+                reduction, reduction, reduction, reduction, reduction);
+            const removed = await applyCredit(env, removal,
+              beforeTxn.remaining_classes < 0 ? beforeTxn.student_id : 0);
             if (!removed.meta.changes)
               return err('This transaction has class history or is needed for existing reservations.', 409);
             await broadcastChange(env, ['admin'], {
@@ -4667,39 +4689,31 @@ export default {
         }
 
         // ── SCHEDULE CAPACITY FLAGS ───────────────────────────────────────────────
-        // Drives the grid's "last available class" (blue) + "over limit" (blue strikethrough)
-        // markers. Rank each student's BOOKED classes — the schedules themselves (not the
-        // reservations, since over-quota classes made under the old system have a schedule but
-        // no reservation) — chronologically, and compare to their non-monthly remaining balance:
-        //   rn == balance → the boundary "last available" class; rn > balance → over the limit.
-        // Excludes trial + cancelled (not official enrollments), reported classes (lr.rid), and
-        // monthly-fee students (unlimited). Balance mirrors /class-balances.
+        // A protected reservation remains funded when an earlier over-limit
+        // schedule is added. Only the last funded open slot gets the boundary flag.
         if (path === '/schedule-limits' && method === 'GET') {
           if (!isAdmin(auth)) return forbidden();
-          await ensureClassTransactionsSchema(env);
-          await ensureScheduleTrialColumn(env);
-          const { results } = await env.DB.prepare(
-            'WITH open_sched AS (' +
-              '  SELECT sch.id AS schedule_id, st.id AS student_id,' +
-              '         ROW_NUMBER() OVER (PARTITION BY st.id ORDER BY sch.date, sch.id) AS rn' +
-              '  FROM schedules sch' +
-              // The schedule's student_id is the sole identity link; unlinked legacy rows
-              // cannot safely be counted against a same-named student.
-              '  JOIN students st ON st.id=sch.student_id' +
-              '  LEFT JOIN (SELECT schedule_id, MAX(id) rid FROM reports GROUP BY schedule_id) lr' +
-              '         ON lr.schedule_id = sch.id' +
-              '  WHERE COALESCE(sch.trial,0)=0 AND COALESCE(sch.cancelled,0)=0 AND lr.rid IS NULL' +
-              '), bal AS (' +
-              '  SELECT s.id AS student_id,' +
-              "         COALESCE(SUM(CASE WHEN ct.type='monthly-fee' THEN 0 ELSE ct.remaining_classes END),0) AS balance," +
-              "         MAX(CASE WHEN ct.type='monthly-fee' AND ct.status='active' THEN 1 ELSE 0 END) AS monthly" +
-              '  FROM students s LEFT JOIN class_transactions ct ON ct.student_id = s.id GROUP BY s.id' +
-              ')' +
-              ' SELECT o.schedule_id AS schedule_id,' +
-              "        CASE WHEN o.rn = b.balance THEN 'lastavail' ELSE 'over' END AS state" +
-              ' FROM open_sched o JOIN bal b ON b.student_id = o.student_id' +
-              ' WHERE b.monthly = 0 AND o.rn >= b.balance',
-          ).all();
+          await ensureCapacitySchema(env);
+          const { results } = await env.DB.prepare(`${classCapacitySql(true)},
+            open_slots AS (
+              SELECT s.id AS schedule_id, s.student_id, s.date, s.timeslot,
+                     COALESCE(c.available,0) AS available,
+                     MAX(0,COALESCE(c.balance,0)) AS balance,
+                     EXISTS (SELECT 1 FROM class_usage u WHERE u.schedule_id=s.id AND u.charged=0) AS funded
+                FROM schedules s JOIN students st ON st.id=s.student_id
+                LEFT JOIN student_capacity c ON c.student_id=s.student_id
+               WHERE COALESCE(c.has_monthly_fee,0)=0
+                 AND COALESCE(s.trial,0)=0 AND COALESCE(s.cancelled,0)=0
+                 AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)
+                 AND NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=s.id AND charged=1)
+            ), ranked AS (
+              SELECT *, ROW_NUMBER() OVER (PARTITION BY student_id, funded
+                ORDER BY date,timeslot,schedule_id) AS rn,
+                COUNT(*) OVER (PARTITION BY student_id, funded) AS bookings FROM open_slots
+            )
+            SELECT schedule_id, CASE WHEN funded AND rn<=balance THEN 'lastavail' ELSE 'over' END AS state
+              FROM ranked WHERE funded=0 OR rn>balance OR (rn=MIN(bookings,balance) AND available=0)
+              ORDER BY date,timeslot,schedule_id`).all();
           const lastavail = [];
           const over = [];
           for (const r of results || []) {
@@ -5601,30 +5615,20 @@ export default {
                   400,
                 );
               }
-              const cap = await studentHasFreeCapacity(env, ref.id);
-              if (!cap.free) {
-                return err(
-                  `Student "${studentName}" has no remaining class balance. Please add classes first.`,
-                  400,
-                );
-              }
             }
-            const res = await env.DB.prepare(
-              'INSERT INTO schedules (teacher_id, date, timeslot, student, student_id, note, trial) VALUES (?,?,?,?,?,?,?)',
-            )
-              .bind(
-                teacher_id,
-                date,
-                timeslot,
-                studentName,
-                ref ? ref.id : 0,
-                note || '',
-                isTrial ? 1 : 0,
-              )
-              .run();
+            const sid = ref?.id || 0;
+            const insert = env.DB.prepare(`${classCapacitySql()}
+              INSERT INTO schedules (teacher_id,date,timeslot,student,student_id,note,trial)
+              SELECT ?,?,?,?,?,?,?
+               WHERE (?=1 OR EXISTS (SELECT 1 FROM student_capacity WHERE has_monthly_fee OR available>=1))
+                 AND NOT EXISTS (SELECT 1 FROM schedules WHERE date=? AND timeslot=?
+                       AND (teacher_id=? OR (student_id=? AND student_id>0)))`)
+              .bind(sid, teacher_id, date, timeslot, studentName, sid, note || '', isTrial ? 1 : 0,
+                isTrial ? 1 : 0, date, timeslot, teacher_id, sid);
+            const [res] = await env.DB.batch(isTrial ? [insert] : [insert, reservationStatement(env, sid)]);
+            if (!res.meta.changes)
+              return err(`The slot is taken or "${studentName}" has no remaining class balance.`, 409);
             const scheduleId = res.meta.last_row_id;
-            if (!isTrial && ref)
-              await reserveClassForSchedule(env, scheduleId, ref.id);
             const schedRow = {
               id: scheduleId,
               teacher_id,
@@ -5678,31 +5682,39 @@ export default {
             // Remember the old teacher so a reassigned class also clears from the
             // previous teacher's live calendar.
             const prevSched = await env.DB.prepare(
-              'SELECT teacher_id FROM schedules WHERE id=?',
-            )
-              .bind(id)
-              .first();
-            // Reset pending_notified so a rescheduled (e.g. moved later) class can be
-            // re-alerted if its new end time passes without a report.
-            await env.DB.prepare(
-              'UPDATE schedules SET teacher_id=?, date=?, timeslot=?, student=?, student_id=?, note=?, trial=?, pending_notified=0 WHERE id=?',
-            )
-              .bind(
-                teacher_id,
-                date,
-                timeslot,
-                studentName,
-                ref ? ref.id : 0,
-                note || '',
-                isTrial ? 1 : 0,
-                id,
-              )
-              .run();
-            // Re-sync the reservation so receipt date/time/student all reflect the edit
-            // (teacher reflects automatically via the live join). Refunds if the old one was charged.
-            await unreserveSchedule(env, id);
-            if (!isTrial && ref)
-              await reserveClassForSchedule(env, id, ref.id);
+              'SELECT teacher_id,student_id,trial FROM schedules WHERE id=?',
+            ).bind(id).first();
+            if (!prevSched) return err('Schedule not found', 404);
+            await ensureCapacitySchema(env);
+            const sid = ref?.id || 0;
+            const changed = prevSched.student_id !== sid || !!prevSched.trial !== isTrial;
+            const edit = env.DB.prepare(`
+              UPDATE schedules SET teacher_id=?,date=?,timeslot=?,student=?,student_id=?,note=?,
+                     trial=?,pending_notified=0
+               WHERE id=? AND student_id=? AND trial=? AND COALESCE(cancelled,0)=0
+                 AND NOT EXISTS (SELECT 1 FROM schedules
+                   WHERE id!=? AND date=? AND timeslot=? AND (teacher_id=? OR (student_id=? AND student_id>0)))
+                 AND (?=0 OR (
+                   NOT EXISTS (SELECT 1 FROM class_usage WHERE schedule_id=? AND charged=1)
+                   AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=?)))`)
+              .bind(teacher_id, date, timeslot, studentName, sid, note || '', isTrial ? 1 : 0,
+                id, prevSched.student_id, prevSched.trial, id, date, timeslot, teacher_id, sid,
+                changed ? 1 : 0, id, id);
+            const statements = [edit];
+            if (changed) {
+              statements.push(env.DB.prepare(
+                'DELETE FROM class_usage WHERE changes()=1 AND schedule_id=? AND charged=0',
+              ).bind(id));
+              if (prevSched.student_id) statements.push(reserveWaiting(env, prevSched.student_id, true));
+              if (sid && !isTrial) statements.push(reserveWaiting(env, sid, false, id));
+            } else {
+              statements.push(env.DB.prepare(
+                'UPDATE class_usage SET date=?,time=? WHERE changes()=1 AND schedule_id=?',
+              ).bind(date, timeslot, id));
+            }
+            const [edited] = await env.DB.batch(statements);
+            if (!edited.meta.changes)
+              return err('The slot is taken or the class can no longer be reassigned.', 409);
             const aud = syncAudience(teacher_id);
             if (
               prevSched &&
@@ -5734,20 +5746,12 @@ export default {
             await ensureScheduleTrialColumn(env); // old (v12) rows may lack the `trial` column
             // Snapshot the schedule for the audit log + live-sync target before it's gone.
             const snap = await env.DB.prepare(
-              'SELECT s.teacher_id, s.student, s.date, s.timeslot, s.note, s.trial, t.fullname AS tf, t.username AS tu FROM schedules s LEFT JOIN teachers t ON t.id=s.teacher_id WHERE s.id=?',
+              'SELECT s.teacher_id, s.student_id, s.student, s.date, s.timeslot, s.note, s.trial, t.fullname AS tf, t.username AS tu FROM schedules s LEFT JOIN teachers t ON t.id=s.teacher_id WHERE s.id=?',
             )
               .bind(id)
               .first();
             if (snap) logMeta.fields = scheduleLogFields(snap);
-            await unreserveSchedule(env, id); // free the receipt slot (refund if it was charged)
-            await env.DB.prepare(
-              'DELETE FROM report_drafts WHERE schedule_id=?',
-            )
-              .bind(id)
-              .run();
-            await env.DB.prepare('DELETE FROM schedules WHERE id=?')
-              .bind(id)
-              .run();
+            await releaseSchedule(env, id, snap?.student_id);
             await broadcastChange(env, syncAudience(snap && snap.teacher_id), {
               resource: 'schedules',
               action: 'remove',
@@ -5772,7 +5776,7 @@ export default {
           await ensureReportDraftSchema(env);
           // Capture the full class info for the audit log (not just the reason).
           const csnap = await env.DB.prepare(
-            'SELECT s.teacher_id, s.student, s.date, s.timeslot, s.note, s.trial, t.fullname AS tf, t.username AS tu FROM schedules s LEFT JOIN teachers t ON t.id=s.teacher_id WHERE s.id=?',
+            'SELECT s.teacher_id, s.student_id, s.student, s.date, s.timeslot, s.note, s.trial, t.fullname AS tf, t.username AS tu FROM schedules s LEFT JOIN teachers t ON t.id=s.teacher_id WHERE s.id=?',
           )
             .bind(id)
             .first();
@@ -5781,15 +5785,7 @@ export default {
               ...scheduleLogFields(csnap),
               { label: 'Reason', value: reason || '—' },
             ];
-          await unreserveSchedule(env, id); // refund the held class — cancelled = not used
-          await env.DB.prepare('DELETE FROM report_drafts WHERE schedule_id=?')
-            .bind(id)
-            .run();
-          await env.DB.prepare(
-            'UPDATE schedules SET cancelled=1, cancel_reason=? WHERE id=?',
-          )
-            .bind(reason, id)
-            .run();
+          await releaseSchedule(env, id, csnap?.student_id, reason);
           await broadcastChange(env, syncAudience(csnap && csnap.teacher_id), {
             resource: 'schedules',
             action: 'upsert',
@@ -5821,6 +5817,8 @@ export default {
             dateMap[source_dates[i]] = dest_dates[i];
           }
 
+          await ensureCapacitySchema(env);
+          if (move) await ensureReportDraftSchema(env);
           const placeholders = source_dates.map(() => '?').join(',');
           const { results: sourceSchedules } = await env.DB.prepare(
             `SELECT * FROM schedules WHERE date IN (${placeholders})`,
@@ -5828,20 +5826,20 @@ export default {
             .bind(...source_dates)
             .all();
 
-          await ensureClassTransactionsSchema(env);
-          await ensureClassUsageChargedColumn(env);
-          await ensureScheduleTrialColumn(env);
-
           const filtered =
             Array.isArray(teacher_ids) && teacher_ids.length
               ? sourceSchedules.filter((s) =>
                   teacher_ids.includes(s.teacher_id),
                 )
               : sourceSchedules;
+          filtered.sort((a,b) => dateMap[a.date].localeCompare(dateMap[b.date]) ||
+            a.timeslot.localeCompare(b.timeslot) || a.id-b.id);
 
           if (!filtered.length) {
             return json({
               inserted: 0,
+              over_limit: 0,
+              skipped: 0,
               deleted: 0,
               message: 'No schedules found for selected dates/teachers.',
             });
@@ -5879,11 +5877,9 @@ export default {
             addStudentKeys(r.student_id, r.date, r.timeslot);
           }
 
-          // Skip (don't proceed with) any copy that clashes with an existing slot OR that would
-          // push the student past their remaining classes; copy/move the rest. Trial classes
-          // never reserve, so they only face the slot check.
+          // A clash is skipped. An unfunded copy stays on the calendar without a hold.
           const skipped = []; // { student, teacher, date, timeslot, reason }
-          const movedSourceIds = [];
+          let overLimit = 0;
           const teacherLabelCache = {};
           const labelFor = async (tid) => {
             if (!(tid in teacherLabelCache))
@@ -5907,11 +5903,45 @@ export default {
               continue;
             }
             const teacherKey = s.teacher_id + '|' + destDate + '|' + s.timeslot;
-            // Slot clash (teacher or student already booked at that date+time) → skip.
-            if (
-              takenTeacher.has(teacherKey) ||
-              hasStudentClash(sid, destDate, s.timeslot)
-            ) {
+            const clash = takenTeacher.has(teacherKey) || hasStudentClash(sid, destDate, s.timeslot);
+            let saved = false;
+            if (!clash) {
+              // Recheck destination and source inside the batch. Every move
+              // statement shares the same guard, with the date update last.
+              const eligible = `SELECT 1 FROM schedules src
+                WHERE src.id=? AND src.date=? AND src.teacher_id=? AND src.timeslot=?
+                  AND src.student_id=? AND src.trial=?
+                  AND NOT EXISTS (SELECT 1 FROM schedules dst
+                    WHERE dst.date=? AND dst.timeslot=src.timeslot
+                      AND (dst.teacher_id=src.teacher_id OR (src.student_id>0 AND dst.student_id=src.student_id)))`;
+              const args = [s.id,s.date,s.teacher_id,s.timeslot,sid,s.trial,destDate];
+              const statements = move ? [
+                env.DB.prepare(`DELETE FROM reports WHERE schedule_id=? AND EXISTS (${eligible})`).bind(s.id,...args),
+                env.DB.prepare(`DELETE FROM report_drafts WHERE schedule_id=? AND EXISTS (${eligible})`).bind(s.id,...args),
+                env.DB.prepare(`UPDATE class_usage SET date=? WHERE schedule_id=? AND EXISTS (${eligible})`)
+                  .bind(destDate,s.id,...args),
+                env.DB.prepare(`UPDATE schedules SET date=?,pending_notified=0 WHERE id=? AND EXISTS (${eligible})`)
+                  .bind(destDate,s.id,...args),
+              ] : [
+                env.DB.prepare(`INSERT INTO schedules (teacher_id,date,timeslot,student,student_id,note,trial)
+                  SELECT teacher_id,?,timeslot,student,student_id,note,trial FROM schedules
+                   WHERE id=? AND EXISTS (${eligible})`).bind(destDate,s.id,...args),
+              ];
+              const mutation = statements.length - 1;
+              if (!s.trial) {
+                statements.push(reserveWaiting(env, sid, true));
+                if (move) statements.push(env.DB.prepare('SELECT 1 FROM class_usage WHERE schedule_id=?').bind(s.id));
+              }
+              const result = await env.DB.batch(statements);
+              const write = result[mutation].meta;
+              saved = write.changes === 1;
+              if (saved && !s.trial && !(move && s.cancelled)) {
+                const usage = result.at(-1).results;
+                const funded = move ? usage.length > 0 : usage.some((u) => u.schedule_id===write.last_row_id);
+                if (!funded) overLimit++;
+              }
+            }
+            if (!saved) {
               skipped.push({
                 student: s.student || '—',
                 teacher: await labelFor(s.teacher_id),
@@ -5921,100 +5951,11 @@ export default {
               });
               continue;
             }
-
-            const res = await env.DB.prepare(
-              'INSERT INTO schedules (teacher_id, date, timeslot, student, student_id, note, trial) VALUES (?,?,?,?,?,?,?)',
-            )
-              .bind(
-                s.teacher_id,
-                destDate,
-                s.timeslot,
-                s.student,
-                sid,
-                s.note || '',
-                s.trial ? 1 : 0,
-              )
-              .run();
-            const destId = res.meta.last_row_id;
-
-            // Settle the reservation. A MOVE carries the source reservation over (no new class
-            // consumed); a COPY (or a move whose source had no reservation) needs a fresh one.
-            let overLimit = false;
-            if (move) {
-              let carried = false;
-              if (!s.trial)
-                carried = await carryUsageToSchedule(
-                  env,
-                  s.id,
-                  destId,
-                  destDate,
-                  s.timeslot,
-                );
-              if (!s.trial && !carried) {
-                const reserved = await reserveClassForSchedule(
-                  env,
-                  destId,
-                  sid,
-                );
-                if (!reserved) overLimit = true;
-              }
-            } else if (!s.trial) {
-              const reserved = await reserveClassForSchedule(
-                env,
-                destId,
-                sid,
-              );
-              if (!reserved) overLimit = true;
-            }
-
-            if (overLimit) {
-              // Would exceed the student's remaining classes → roll back the insert. For a move,
-              // leave the source (and its reports) untouched so nothing is lost.
-              await env.DB.prepare('DELETE FROM schedules WHERE id=?')
-                .bind(destId)
-                .run();
-              skipped.push({
-                student: s.student || '—',
-                teacher: await labelFor(s.teacher_id),
-                date: destDate,
-                timeslot: s.timeslot,
-                reason: 'no remaining classes',
-              });
-              continue;
-            }
-
-            // Success — guard the batch against clashing with itself, then finalise.
             takenTeacher.add(teacherKey);
             addStudentKeys(sid, destDate, s.timeslot);
-            if (move) {
-              movedSourceIds.push(s.id);
-              // The moved schedule is clean — its report/draft do not follow it. Best-effort.
-              try {
-                await env.DB.prepare('DELETE FROM reports WHERE schedule_id=?')
-                  .bind(s.id)
-                  .run();
-              } catch (e) {}
-              try {
-                await env.DB.prepare(
-                  'DELETE FROM report_drafts WHERE schedule_id=?',
-                )
-                  .bind(s.id)
-                  .run();
-              } catch (e) {}
-            }
             inserted++;
           }
-
-          // MOVE removes only the sources that were actually moved (skipped ones stay put).
-          let deleted = 0;
-          if (move) {
-            for (const sid of movedSourceIds) {
-              await env.DB.prepare('DELETE FROM schedules WHERE id=?')
-                .bind(sid)
-                .run();
-              deleted++;
-            }
-          }
+          const deleted = move ? inserted : 0;
 
           // Record the skipped classes (with names) in the audit log so there is a searchable
           // reason each slot was not scheduled.
@@ -6046,6 +5987,7 @@ export default {
           return json({
             inserted,
             deleted,
+            over_limit: overLimit,
             skipped: skipped.length,
             skipped_details: skipped,
             success: true,

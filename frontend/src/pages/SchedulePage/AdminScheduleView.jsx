@@ -32,10 +32,12 @@ export default function AdminScheduleView({
   const [limits, setLimits] = useState({ lastavail: new Set(), over: new Set() });
   useEffect(() => {
     let alive = true;
+    let request = 0;
     const load = () => {
+      const current = ++request;
       apiFetch('/schedule-limits')
         .then((d) => {
-          if (!alive) return;
+          if (!alive || current !== request) return;
           setLimits({
             lastavail: new Set(Array.isArray(d && d.lastavail) ? d.lastavail : []),
             over: new Set(Array.isArray(d && d.over) ? d.over : []),
@@ -51,7 +53,7 @@ export default function AdminScheduleView({
       alive = false;
       if (off) off();
     };
-  }, []);
+  }, [schedules, reports]);
 
   // Remember each teacher table's horizontal scroll so creating/deleting a
   // schedule doesn't snap the view back to day 1 (legacy renderAdminSchedule).

@@ -172,11 +172,7 @@ export default function CopyMoveModal({ open, isMove, onClose, teachers, schedul
       const base = isMove
         ? `Moved ${res.inserted} schedule(s)!`
         : `Copied ${res.inserted} schedule(s)!`;
-      toast(
-        res.skipped
-          ? `${base} Skipped ${res.skipped} — time slot taken or no remaining classes.`
-          : base,
-      );
+      toast(`${base}${res.over_limit ? ` ${res.over_limit} over limit (no capacity available).` : ''}${res.skipped ? ` Skipped ${res.skipped} due to conflicts or invalid links.` : ''}`);
       onClose();
     } catch (e) {
       toast(e.message || 'Could not process the copy/move.');
