@@ -10,24 +10,21 @@ import { apiFetch } from '../lib/apiClient.js';
 import { WS_BASE } from '../lib/workerUrl.js';
 import { emitRealtime } from '../lib/realtime.js';
 import { playNotifSound } from '../lib/notifSound.js';
+import { createNotificationFeed } from '../lib/notificationFeed.js';
 import { useAuth } from './AuthContext.jsx';
 import { useToast } from './ToastProvider.jsx';
 import { useConfirm } from './ConfirmProvider.jsx';
 
 const NotifCtx = createContext(null);
 
-// Real-time notifications: load once on app open, then receive pushes over a
-// WebSocket (no polling — keeps D1 reads near zero). Faithful port of
-// app.js:2787-2991: 2s→60s reconnect backoff, 30s ping/pong, 50-item cache,
-// re-read D1 only on reconnect.
+// Live pushes over WebSocket, with a snapshot on login, reconnect and writes.
 export function NotificationsProvider({ children }) {
   const { user, token } = useAuth();
   const toast = useToast();
   const showConfirm = useConfirm();
 
-  const [notifs, setNotifs] = useState([]);
-  const notifsRef = useRef([]);
-  notifsRef.current = notifs;
+  const [{ notifs, unreadCount }, setFeed] = useState({ notifs: [], unreadCount: 0 });
+  const feedRef = useRef(null);
 
   const socketRef = useRef(null);
   const pingTimerRef = useRef(null);
@@ -36,21 +33,14 @@ export function NotificationsProvider({ children }) {
   const connectedBeforeRef = useRef(false);
   const closedByUsRef = useRef(false);
 
-  const loadNotifs = useCallback(async () => {
-    try {
-      const list = await apiFetch('/notifications');
-      setNotifs(Array.isArray(list) ? list : []);
-    } catch (e) {
-      /* keep existing cache */
-    }
-  }, []);
+  const loadNotifs = useCallback(() => feedRef.current?.reload(), []);
 
   useEffect(() => {
-    if (!user || !token) {
-      setNotifs([]);
-      connectedBeforeRef.current = false;
-      return;
-    }
+    setFeed({ notifs: [], unreadCount: 0 });
+    connectedBeforeRef.current = false;
+    if (!user || !token) return;
+    const feed = createNotificationFeed(apiFetch, setFeed, () => toast('Unable to update notifications.'));
+    feedRef.current = feed;
 
     closedByUsRef.current = false;
 
@@ -122,27 +112,7 @@ export function NotificationsProvider({ children }) {
             emitRealtime('sync', data);
             return;
           }
-          if (data && data.kind === 'notif') {
-            if (data.id != null) {
-              setNotifs((prev) => {
-                if (prev.some((n) => n.id === data.id)) return prev;
-                const next = [
-                  {
-                    id: data.id,
-                    message: data.message || '',
-                    type: data.type || 'info',
-                    student_name: data.student_name || '',
-                    read: 0,
-                    created_at: data.created_at || new Date().toISOString(),
-                  },
-                  ...prev,
-                ];
-                if (next.length > 50) next.pop();
-                return next;
-              });
-            } else {
-              loadNotifs();
-            }
+          if (data && data.kind === 'notif' && feed.receive(data)) {
             toast(data.message || 'New notification');
             // One chime per push; throttled inside so a burst won't stack.
             playNotifSound();
@@ -167,36 +137,20 @@ export function NotificationsProvider({ children }) {
     connect();
 
     return () => {
+      feed.dispose();
+      feedRef.current = null;
       closedByUsRef.current = true;
       closeSocket();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user && user.id, token]);
 
-  const unreadCount = notifs.filter((n) => !n.read).length;
-
-  const markRead = useCallback(async (id) => {
-    setNotifs((prev) => prev.map((n) => (n.id == id ? { ...n, read: 1 } : n)));
-    try {
-      await apiFetch('/notifications', 'POST', { id });
-    } catch (e) {}
-  }, []);
-
-  const markAllRead = useCallback(async () => {
-    setNotifs((prev) => prev.map((n) => ({ ...n, read: 1 })));
-    try {
-      await apiFetch('/notifications/read-all', 'POST');
-    } catch (e) {}
-  }, []);
-
-  const deleteNotif = useCallback(async (id) => {
-    setNotifs((prev) => prev.filter((n) => n.id != id));
-    try {
-      await apiFetch('/notifications/' + id, 'DELETE');
-    } catch (e) {}
-  }, []);
+  const markRead = useCallback((id) => feedRef.current?.write('/notifications', 'POST', { id }), []);
+  const markAllRead = useCallback(() => feedRef.current?.write('/notifications/read-all', 'POST'), []);
+  const deleteNotif = useCallback((id) => feedRef.current?.write('/notifications/' + id, 'DELETE'), []);
 
   const clearAll = useCallback(async () => {
+    const feed = feedRef.current;
     const ok = await showConfirm({
       title: 'Clear all notifications?',
       message:
@@ -205,11 +159,7 @@ export function NotificationsProvider({ children }) {
       danger: true,
       hideCancel: true,
     });
-    if (!ok) return;
-    setNotifs([]);
-    try {
-      await apiFetch('/notifications/clear-all', 'POST');
-    } catch (e) {}
+    if (ok) await feed?.write('/notifications/clear-all', 'POST');
   }, [showConfirm]);
 
   const value = {
