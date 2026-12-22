@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { LazyMotion, domAnimation, m, useReducedMotion } from 'framer-motion';
+import { AnimatePresence, LazyMotion, domAnimation, m, useReducedMotion } from 'framer-motion';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useReadinessList } from '../../context/ReadinessProvider.jsx';
 
@@ -37,10 +37,9 @@ function TeacherGroup({ title, teachers, ready }) {
   );
 }
 
-function ReadinessDialog({ onClose }) {
+function ReadinessDialog({ onClose, rows, failed, refresh }) {
   const dialog = useRef(null);
   const reduceMotion = useReducedMotion();
-  const { rows, failed, refresh } = useReadinessList(true);
   useEffect(() => {
     const node = dialog.current;
     // Use the browser's top layer, including when another app modal is open.
@@ -53,30 +52,33 @@ function ReadinessDialog({ onClose }) {
       onKeyDown={(e) => { if (e.key === 'Escape') e.stopPropagation(); }}
       onCancel={(e) => { e.preventDefault(); onClose(); }}
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <EdgeToggle open onClick={onClose} />
       <LazyMotion features={domAnimation}>
-        <m.div className="readiness-panel"
-          initial={reduceMotion ? false : { x: '100vw' }}
-          animate={{ x: 0 }}
-          transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}>
-          <header>
-            <h2 id="readiness-title">Teacher readiness</h2>
-            <button type="button" className="modal-close" onClick={onClose} aria-label="Close teacher readiness">
-              <i className="fa-solid fa-xmark" aria-hidden="true" />
-            </button>
-          </header>
-          <div className="readiness-list" aria-live="polite">
-            {failed ? (
-              <p>Could not load teachers. <button type="button" className="btn btn-sm btn-secondary" onClick={refresh}>Retry</button></p>
-            ) : !rows ? <p>Loading teachers…</p> : (
-              <>
-                <TeacherGroup title="Ready" teachers={rows.filter((t) => t.ready)} ready />
-                <TeacherGroup title="Not ready" teachers={rows.filter((t) => !t.ready)} />
-              </>
-            )}
+        <m.div className="readiness-slide"
+          initial={reduceMotion ? false : { x: '100%' }}
+          animate={{ x: '0%' }}
+          exit={{ x: reduceMotion ? '0%' : '100%' }}
+          transition={{ duration: reduceMotion ? 0 : 0.28, ease: [0.16, 1, 0.3, 1] }}>
+          <div className="readiness-panel">
+            <header>
+              <h2 id="readiness-title">Teacher readiness</h2>
+              <button type="button" className="modal-close" onClick={onClose} aria-label="Close teacher readiness">
+                <i className="fa-solid fa-xmark" aria-hidden="true" />
+              </button>
+            </header>
+            <div className="readiness-list" aria-live="polite">
+              {failed ? (
+                <p>Could not load teachers. <button type="button" className="btn btn-sm btn-secondary" onClick={refresh}>Retry</button></p>
+              ) : !rows ? <p>Loading teachers…</p> : (
+                <>
+                  <TeacherGroup title="Ready" teachers={rows.filter((t) => t.ready)} ready />
+                  <TeacherGroup title="Not ready" teachers={rows.filter((t) => !t.ready)} />
+                </>
+              )}
+            </div>
           </div>
         </m.div>
       </LazyMotion>
-      <EdgeToggle open onClick={onClose} />
     </dialog>
   );
 }
@@ -84,11 +86,14 @@ function ReadinessDialog({ onClose }) {
 export default function TeacherReadiness() {
   const { isAdmin } = useAuth();
   const [open, setOpen] = useState(false);
+  const readiness = useReadinessList(isAdmin);
   if (!isAdmin) return null;
   return createPortal(
     <>
       <EdgeToggle open={false} onClick={() => setOpen(true)} />
-      {open && <ReadinessDialog onClose={() => setOpen(false)} />}
+      <AnimatePresence>
+        {open && <ReadinessDialog key="readiness" {...readiness} onClose={() => setOpen(false)} />}
+      </AnimatePresence>
     </>,
     document.body,
   );

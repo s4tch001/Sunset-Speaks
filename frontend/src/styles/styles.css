@@ -4273,15 +4273,16 @@ textarea.form-control {
   right: 0;
   transform: translateY(-50%);
   z-index: 2147483646;
-  width: 26px;
-  min-height: 44px;
+  width: 20px;
+  min-height: 36px;
+  padding: 0;
   border: 1px solid var(--border);
   border-right: 0;
   border-radius: var(--radius) 0 0 var(--radius);
   box-shadow: var(--shadow);
   background: var(--surface);
   color: var(--accent);
-  font-size: 14px;
+  font-size: 12px;
   cursor: pointer;
 }
 .readiness-tab:hover { background: var(--accent-light); }
@@ -4300,30 +4301,45 @@ textarea.form-control {
   height: 100%;
   max-height: none;
   border: none;
+  padding: 0;
+  overflow: clip;
   background: transparent;
   color: var(--text);
 }
 .readiness-dialog::backdrop { background: rgb(15 23 42 / 18%); }
-.readiness-panel {
+.readiness-slide {
   position: absolute;
-  right: max(38px, calc(26px + env(safe-area-inset-right, 0px)));
+  top: calc(12px + var(--safe-top));
+  right: 0;
   bottom: calc(12px + var(--safe-bottom));
-  width: min(360px, calc(100% - 50px - env(safe-area-inset-right, 0px)));
-  max-height: min(550px, calc(100% - 24px - var(--safe-top) - var(--safe-bottom)));
+  width: min(392px, calc(100% - 12px));
+  padding-right: max(32px, calc(20px + env(safe-area-inset-right, 0px)));
+  display: flex;
+  align-items: flex-end;
+  pointer-events: none;
+}
+.readiness-panel {
+  width: 100%;
+  max-height: min(550px, 100%);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  pointer-events: auto;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow-lg);
 }
 @media (max-width: 600px) {
+  .readiness-slide {
+    left: 0;
+    width: 100%;
+    padding-inline: 32px;
+    align-items: center;
+    justify-content: center;
+  }
   .readiness-panel {
-    inset: 0;
-    margin: auto;
-    width: min(360px, calc(100% - 76px));
-    height: fit-content;
+    max-width: 360px;
   }
 }
 .readiness-panel header, .readiness-group li, .readiness-group h3 {
