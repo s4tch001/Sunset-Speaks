@@ -92,3 +92,26 @@ test('deactivation removes a ready teacher and reactivation starts Not ready', a
   await update('Active');
   assert.equal((await success('GET', path)).find((r) => r.id === 1).ready, 0);
 });
+
+test('automatic account blocking refreshes the admin list and clears a previous check-in', async (t) => {
+  const { as, database, request, success, sockets } = await setup(t);
+  as('teacher');
+  await success('PUT', path, { ready: true });
+  as('admin');
+  database.exec(`
+    INSERT INTO login_rate_limits (attempt_key, failed_count, updated_at)
+    VALUES ('unknown:test-teacher', 4, datetime('now'));
+  `);
+  const result = await request('POST', '/auth/login', {
+    username: 'test-teacher', password: 'invalid',
+  }, { authenticated: false });
+  assert.equal(result.body.account_blocked, true);
+  const event = sockets[0].events.at(-1);
+  assert.equal(event.resource, 'teachers');
+  assert.equal(event.row.status, 'Login Blocked');
+  assert.deepEqual((await success('GET', path)).map((r) => r.id), [2]);
+  await success('PUT', '/teachers/1', {
+    username: 'test-teacher', fullname: 'Test Teacher', status: 'Active', color: '#2563eb',
+  });
+  assert.equal((await success('GET', path)).find((r) => r.id === 1).ready, 0);
+});

@@ -29,13 +29,13 @@ export function useReadinessList(enabled) {
     const offSync = onRealtime('sync', (event) => {
       if (event.resource === 'teacher-readiness' || event.resource === 'teachers') refresh();
     });
-    const offReconnect = onRealtime('reconnect', refresh);
+    const offOpen = onRealtime('socket-open', refresh);
     const onVisible = () => { if (!document.hidden) refresh(); };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       revision.current++;
       offSync();
-      offReconnect();
+      offOpen();
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [enabled, refresh]);

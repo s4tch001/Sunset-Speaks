@@ -3662,6 +3662,16 @@ export default {
                 .bind('Login Blocked', loginAccount.id)
                 .run();
               await clearLoginFailuresForUsername(env, loginAccount.username);
+              if (loginAccount.table === 'teachers') {
+                await ensureReadinessSchema(env);
+                await env.DB.prepare('DELETE FROM teacher_readiness WHERE teacher_id=?')
+                  .bind(loginAccount.id).run();
+                const row = await env.DB.prepare('SELECT id, username, fullname, color, status FROM teachers WHERE id=?')
+                  .bind(loginAccount.id).first();
+                if (row) await broadcastChange(env, ['admin'], {
+                  resource: 'teachers', action: 'upsert', id: row.id, row,
+                });
+              }
               return json(
                 {
                   error:

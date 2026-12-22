@@ -5,6 +5,7 @@
 //
 // Events:
 //   'sync'      → payload = the server's { kind:'sync', resource, action, id, row, scope }
+//   'socket-open' → the socket is listening, including its first connection
 //   'reconnect' → (no payload) the socket re-opened; subscribers may re-validate
 //                 anything they have loaded to recover changes missed while offline.
 const channels = new Map(); // event -> Set<fn>

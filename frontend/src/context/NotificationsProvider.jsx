@@ -92,6 +92,8 @@ export function NotificationsProvider({ children }) {
         ws.onopen = () => {
           reconnectDelayRef.current = 2000;
           startPing();
+          // Readiness may have loaded before the first socket was listening.
+          emitRealtime('socket-open');
           // Only re-read D1 on a RECONNECT (catch anything missed offline).
           if (connectedBeforeRef.current) {
             loadNotifs();
