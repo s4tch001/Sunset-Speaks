@@ -5467,7 +5467,7 @@ export default {
           await ensureNotificationsSchema(env);
           if (method === 'GET') {
             const { results } = await env.DB.prepare(
-              `SELECT * FROM notifications WHERE ${notifWhere.clause} ORDER BY created_at DESC, id DESC LIMIT 50`,
+              `SELECT * FROM notifications WHERE ${notifWhere.clause} ORDER BY created_at DESC, id DESC LIMIT 99`,
             )
               .bind(...notifWhere.args)
               .all();

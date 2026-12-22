@@ -1,3 +1,9 @@
+const HISTORY_LIMIT = 99;
+
+export function notificationBadge(count) {
+  return count > 99 ? '99+' : String(count);
+}
+
 // One feed per signed-in session. The dropdown is a window into the history,
 // so its length can never be used as an upper bound for the unread badge.
 export function createNotificationFeed(request, publish, onWriteError) {
@@ -36,7 +42,7 @@ export function createNotificationFeed(request, publish, onWriteError) {
       reload();
     } else {
       if (notifs.some((item) => item.id === data.id)) return false;
-      notifs = [{ ...data, read: 0, created_at: data.created_at || new Date().toISOString() }, ...notifs].slice(0, 50);
+      notifs = [{ ...data, read: 0, created_at: data.created_at || new Date().toISOString() }, ...notifs].slice(0, HISTORY_LIMIT);
       unreadCount++;
       publish({ notifs, unreadCount });
       // A snapshot already in flight may or may not include this push.

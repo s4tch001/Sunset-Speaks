@@ -4256,6 +4256,7 @@ textarea.form-control {
   display: block;
 }
 .notif-badge {
+  white-space: nowrap;
   position: absolute;
   top: 0;
   right: 2px;

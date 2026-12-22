@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { notificationBadge } from '../../lib/notificationFeed.js';
 import {
   useNotifications,
   formatNotifTime,
@@ -16,6 +17,7 @@ export default function NotifBell() {
     markAllRead,
     deleteNotif,
     clearAll,
+    reload,
   } = useNotifications();
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -31,14 +33,15 @@ export default function NotifBell() {
 
   if (!bellVisible) return null;
 
-  const badge = unreadCount > 99 ? '99+' : String(unreadCount);
-
   return (
     <div className="notif-bell-wrap" ref={wrapRef} style={{ display: 'flex' }}>
       <button
         className="notif-bell-btn"
+        aria-label={`Notifications, ${unreadCount} unread`}
+        aria-expanded={open}
         onClick={(e) => {
           e.stopPropagation();
+          if (!open) reload();
           setOpen((o) => !o);
         }}
       >
@@ -46,7 +49,7 @@ export default function NotifBell() {
         {unreadCount > 0 && <span className="bell-dot" style={{ display: 'block' }}></span>}
         {unreadCount > 0 && (
           <span className="notif-badge" style={{ display: 'flex' }}>
-            {badge}
+            {notificationBadge(unreadCount)}
           </span>
         )}
       </button>
@@ -76,7 +79,7 @@ export default function NotifBell() {
               <div
                 key={n.id}
                 className={'notif-item' + (n.read ? '' : ' unread')}
-                onClick={() => markRead(n.id)}
+                onClick={() => { if (!n.read) markRead(n.id); }}
               >
                 <button
                   type="button"
