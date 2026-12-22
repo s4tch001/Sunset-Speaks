@@ -259,9 +259,9 @@ async function teacherReadiness(request, env, auth) {
       RETURNING teacher_id`).bind(body.ready ? 1 : 0, changedAt, changeId, auth.id),
     env.DB.prepare(`
       INSERT INTO notifications (message, teacher_id, admin_id)
-      SELECT t.fullname || ' is Ready · ' || ?, 0, a.id
+      SELECT t.fullname || CASE WHEN r.ready=1 THEN ' is Ready · ' ELSE ' is Not ready · ' END || ?, 0, a.id
         FROM teacher_readiness r JOIN teachers t ON t.id=r.teacher_id CROSS JOIN admins a
-       WHERE r.teacher_id=? AND r.change_id=? AND r.ready=1 AND a.status='Active'
+       WHERE r.teacher_id=? AND r.change_id=? AND a.status='Active'
       RETURNING id, admin_id, message`).bind(phDateTimeLabel(changedAt) + ' PHT', auth.id, changeId),
     readinessQuery(env, auth),
   ]);

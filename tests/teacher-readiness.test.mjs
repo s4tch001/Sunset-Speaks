@@ -71,9 +71,24 @@ test('duplicate check-ins produce one dated notice per active admin and a scoped
   }
   assert.deepEqual(sockets[2].events.map((e) => e.resource), ['teacher-readiness']);
   assert.deepEqual(sockets[3].events, []);
-  await success('PUT', path, { ready: false });
-  assert.deepEqual(sockets[0].events.map((e) => e.kind), ['sync', 'notif', 'sync']);
-  assert.equal(sockets[0].events.at(-1).row.ready, 0);
+  const [out, duplicateOut] = await Promise.all([
+    success('PUT', path, { ready: false }),
+    success('PUT', path, { ready: false }),
+  ]);
+  assert.deepEqual(out, duplicateOut);
+  const outNotices = database.prepare("SELECT * FROM notifications WHERE message LIKE '% is Not ready %' ORDER BY admin_id").all();
+  assert.deepEqual(outNotices.map((n) => n.admin_id), [1, 2]);
+  const outTime = new Date(Date.parse(out.changed_at) + 8 * 3600000).toISOString().slice(0, 16).replace('T', ' ');
+  for (const [i, n] of outNotices.entries()) {
+    assert.equal(n.message, 'Test Teacher is Not ready · ' + outTime + ' PHT');
+    assert.deepEqual(sockets[i].events.map((e) => e.kind), ['sync', 'notif', 'sync', 'notif']);
+    assert.equal(sockets[i].events[2].row.ready, 0);
+    assert.equal(sockets[i].events[3].id, n.id);
+    assert.equal(sockets[i].events[3].message, n.message);
+  }
+  assert.equal(hooks.length, 2);
+  assert.deepEqual(sockets[2].events.map((e) => e.resource), ['teacher-readiness', 'teacher-readiness']);
+  assert.deepEqual(sockets[3].events, []);
   as('admin');
   assert.ok((await success('GET', path)).every((r) => !r.ready));
 });
