@@ -55,9 +55,9 @@ function ReadinessDialog({ onClose }) {
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <LazyMotion features={domAnimation}>
         <m.div className="readiness-panel"
-          initial={reduceMotion ? false : { x: '110%', opacity: 0 }}
-          animate={{ x: 0, opacity: 1 }}
-          transition={{ duration: 0.3, ease: 'easeOut' }}>
+          initial={reduceMotion ? false : { x: '100vw' }}
+          animate={{ x: 0 }}
+          transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}>
           <header>
             <h2 id="readiness-title">Teacher readiness</h2>
             <button type="button" className="modal-close" onClick={onClose} aria-label="Close teacher readiness">
