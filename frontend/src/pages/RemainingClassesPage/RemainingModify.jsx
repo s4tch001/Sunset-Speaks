@@ -5,7 +5,7 @@ import { useToast } from '../../context/ToastProvider.jsx';
 import StudentField from '../../components/ui/StudentField.jsx';
 import MultiStudentField from '../../components/ui/MultiStudentField.jsx';
 import ReceiptPicker from '../../components/ui/ReceiptPicker.jsx';
-import { buildCardModel } from '../../lib/receiptCard.js';
+import { buildCardModel, manualDeductionError } from '../../lib/receiptCard.js';
 import { useReceiptModal } from './ReceiptModalContext.jsx';
 import {
   isValidReceiptNo,
@@ -99,9 +99,14 @@ export default function RemainingModify() {
   const [f, setF] = useState(EMPTY);
   const [busy, setBusy] = useState(false);
   const [manualTransactions, setManualTransactions] = useState(null);
+  const [manualRevision, setManualRevision] = useState(0);
   const manualReceipt = type === 'manual' && f.studentId && f.receipt.trim() && manualTransactions
     ? buildCardModel(manualTransactions, f.receipt, f.student, data.teachers)
     : null;
+  const deducting = type === 'manual' && f.direction === 'subtract';
+  const deductionError = deducting && f.studentId && f.receipt.trim()
+    ? manualDeductionError(manualReceipt, Number(f.classes))
+    : '';
   // The student's active monthly fee (if any) while the Monthly Fee form is open.
   // When set, the form records a recurring payment instead of a new enrollment.
   const [activeMf, setActiveMf] = useState(null);
@@ -193,6 +198,7 @@ export default function RemainingModify() {
         const classes = Number(f.classes);
         if (!f.studentId) return toast('Please select a student.');
         if (!Number.isSafeInteger(classes) || classes < 1) return toast('Number of classes must be a positive whole number.');
+        if (deductionError) return toast(deductionError);
         if (!f.receipt.trim()) return toast('Please choose or create a receipt number.');
         if (!isValidReceiptNo(f.receipt)) return toast('Receipt no. must be in the format YYYY-### (e.g. 2026-001).');
         const sid = f.studentId;
@@ -277,6 +283,11 @@ export default function RemainingModify() {
       clearForm();
       afterSuccess();
     } catch (e) {
+      // Another admin may have spent or reserved classes after this form loaded.
+      if (deducting && e.status === 409) {
+        setManualTransactions(null);
+        setManualRevision((n) => n + 1);
+      }
       toast('Error: ' + (e.message || String(e)));
     } finally {
       setBusy(false);
@@ -297,8 +308,8 @@ export default function RemainingModify() {
     </div>
   );
 
-  const submitBtn = (label) => (
-    <button className="btn btn-primary" onClick={submit} disabled={busy}>
+  const submitBtn = (label, disabled = false) => (
+    <button className="btn btn-primary" onClick={submit} disabled={busy || disabled}>
       {busy ? 'Saving…' : label}
     </button>
   );
@@ -442,12 +453,12 @@ export default function RemainingModify() {
           </div>
           <div className="form-group">
             <label>Receipt No.</label>
-            <ReceiptPicker key={f.studentId} studentId={f.studentId} value={f.receipt} onChange={(v) => set('receipt', v)}
+            <ReceiptPicker key={f.studentId + ':' + manualRevision} studentId={f.studentId} value={f.receipt} onChange={(v) => set('receipt', v)}
               onTransactions={setManualTransactions} mode="pick" />
             {manualReceipt && !manualReceipt.notFound && (
               <div className="manual-receipt-balance" role="status">
                 <span>Remaining classes: <strong>{manualReceipt.remainingDisplay}</strong></span>
-                <span>Available to deduct: <strong>{manualReceipt.available}</strong></span>
+                <span>Available to deduct: <strong>{manualReceipt.available ?? '—'}</strong></span>
               </div>
             )}
           </div>
@@ -465,14 +476,21 @@ export default function RemainingModify() {
             </div>
             <div className="form-group">
               <label>Number of Classes</label>
-              <input type="number" className="form-control" min="1" step="1" placeholder="e.g. 2" value={f.classes} onChange={(e) => set('classes', e.target.value)} />
+              <input type="number" className="form-control" min="1" step="1" max={deducting ? manualReceipt?.available : undefined}
+                placeholder="e.g. 2" value={f.classes} onChange={(e) => set('classes', e.target.value)}
+                aria-describedby={deductionError ? 'manual-deduction-error' : undefined} />
+              {deductionError && (
+                <div id="manual-deduction-error" role="status" style={{ color: 'var(--red)', fontSize: 13, marginTop: 6 }}>
+                  {deductionError}
+                </div>
+              )}
             </div>
           </div>
           <div className="form-group">
             <label>Note</label>
             <textarea className="form-control" placeholder="Enter note" value={f.note} onChange={(e) => set('note', e.target.value)} />
           </div>
-          {submitBtn('Submit Adjustment')}
+          {submitBtn('Submit Adjustment', !!deductionError)}
         </div>
       )}
 

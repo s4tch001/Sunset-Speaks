@@ -72,6 +72,16 @@ export function sumLineText(it) {
   return label + (date ? ' · ' + date : '');
 }
 
+// The Worker checks this limit again atomically when it writes the debit.
+export function manualDeductionError(receipt, count) {
+  if (!receipt) return 'Wait for the receipt balance to load before deducting classes.';
+  if (receipt.notFound) return 'Select an existing receipt for this student to deduct classes.';
+  if (!Number.isSafeInteger(receipt.available)) return 'Reload the receipt to check the available classes.';
+  if (receipt.available <= 0) return 'This receipt has no classes available to deduct.';
+  if (count > receipt.available) return `You can deduct at most ${receipt.available} class(es) from this receipt.`;
+  return '';
+}
+
 // Faithful port of showReceiptCard's data assembly (no DOM).
 export function buildCardModel(txns, receiptNo, studentName, teachers) {
   receiptNo = (receiptNo || '').trim();
