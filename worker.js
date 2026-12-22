@@ -8,6 +8,7 @@ import {
   completeLegacyPermissions,
   requiredRemainingPermissions,
 } from './worker-policy.mjs';
+import { REPORT_IMAGE_LIMIT, REPORT_IMAGE_LABELS, reportImageEntries, reportImageFields } from './frontend/src/lib/reportImages.js';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -791,9 +792,8 @@ async function reportLogFields(
         .trim()
         .slice(0, 2000) || '—',
   });
-  const imgs = Array.isArray(body.images) ? body.images : [];
-  const links = imgs
-    .map((im, i) => ({ href: toHref(im), label: 'Image ' + (i + 1) }))
+  const links = reportImageEntries(body)
+    .map((im, i) => ({ href: toHref(im), label: REPORT_IMAGE_LABELS[im.group] + ' · ' + (i + 1) }))
     .filter((l) => l.href);
   fields.push(
     links.length ? { label: 'Images', links } : { label: 'Images', value: '—' },
@@ -2458,7 +2458,7 @@ async function ensureAccountSchema(env) {
 function normalizeReportRow(r) {
   return {
     ...r,
-    images: JSON.parse(r.images || '[]'),
+    ...reportImageFields(reportImageEntries(r)),
     absent: !!r.absent,
     link: r.link || '',
     book: r.book || '',
@@ -2473,7 +2473,7 @@ function normalizeReportRow(r) {
 function normalizeReportDraftRow(r) {
   return {
     ...r,
-    images: JSON.parse(r.images || '[]'),
+    ...reportImageFields(reportImageEntries(r)),
     absent: !!r.absent,
     link: r.link || '',
     book: r.book || '',
@@ -2981,26 +2981,47 @@ function sniffImageType(bytes) {
   return null;
 }
 
-// Only accept report image references the app itself produces: the public r2.dev URL, the local
-// /files/ serving URL, or a bare "reports/<file>" key. Anything else (e.g. an injected
-// "><img onerror=...> string) is dropped before storage — defense against stored XSS.
-function isAllowedReportImage(value) {
-  if (typeof value !== 'string') return false;
-  const s = value.trim();
-  if (!s) return false;
-  if (s.startsWith('reports/')) return true;
+const REPORT_BUCKET_ORIGIN = 'https://pub-c35adffb9f7e4748afc1fb60d8ab4c78.r2.dev';
+const reportKeyPattern = /^reports\/[a-zA-Z0-9_.-]+\.(png|jpg|jpeg|gif|webp|bmp)$/i;
+
+// Only accept keys and public/local URLs produced by the upload endpoint.
+function getReportImageKey(value, origin) {
+  if (typeof value !== 'string') return null;
+  if (reportKeyPattern.test(value)) return value;
   try {
-    const u = new URL(s);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    const p = u.pathname.replace(/^\/+/, '');
-    return p.startsWith('reports/') || p.startsWith('files/reports/');
-  } catch (e) {
-    return false;
-  }
+    const u = new URL(value);
+    if (u.username || u.password || u.search || u.hash) return null;
+    if (u.origin === REPORT_BUCKET_ORIGIN && reportKeyPattern.test(u.pathname.slice(1)))
+      return u.pathname.slice(1);
+    if (u.origin === origin && u.pathname.startsWith('/files/') && reportKeyPattern.test(u.pathname.slice(7)))
+      return u.pathname.slice(7);
+  } catch {}
+  return null;
 }
-function sanitizeReportImages(images) {
-  if (!Array.isArray(images)) return [];
-  return images.filter(isAllowedReportImage).slice(0, 30);
+
+async function prepareReportImages(env, request, images = [], groups, draft = false) {
+  if (!Array.isArray(images) || images.length > REPORT_IMAGE_LIMIT)
+    return { error: 'Use up to 30 images per report.' };
+  if (groups !== undefined && (!Array.isArray(groups) || groups.length !== images.length ||
+      groups.some((g) => typeof g !== 'string' || !Object.hasOwn(REPORT_IMAGE_LABELS, g))))
+    return { error: 'Invalid screenshot categories.' };
+  const origin = new URL(request.url).origin;
+  const keys = images.map((url) => getReportImageKey(url, origin));
+  if (keys.some((key) => !key)) return { error: 'Invalid report image. Please upload it again.' };
+  const entries = reportImageEntries({ images, image_groups: groups });
+  if (!draft) {
+    const required = ['start', 'end'].map((group) => keys[entries.findIndex((e) => e.group === group)]);
+    if (!required[0] || !required[1] || required[0] === required[1])
+      return { error: 'Upload separate Start of the Class and End of the Class screenshots.' };
+    if (env.BUCKET?.head) {
+      const uploads = await Promise.all(required.map((key) => env.BUCKET.head(key)));
+      if (uploads.some((file) => !file)) return { error: 'A required screenshot is missing. Please upload it again.' };
+    }
+  }
+  return {
+    stored: JSON.stringify(entries.map((item) => item.group === 'general' ? item.url : item)),
+    fields: reportImageFields(entries),
+  };
 }
 // Persist only http(s) links (blocks javascript:/data:/etc.) — mirrors the frontend check.
 function sanitizeStoredLink(link) {
@@ -3014,46 +3035,29 @@ function sanitizeStoredLink(link) {
   }
 }
 
-function getReportImageKey(image) {
-  const value = typeof image === 'string' ? image : image?.url;
-  if (typeof value !== 'string' || !value.trim()) return null;
-  const raw = value.trim();
-  if (raw.startsWith('reports/')) return raw;
-  // Extract the "reports/<file>" key from a full URL. Handles both the public r2.dev URL
-  // (pathname "/reports/...") and the local /files/ serving URL (pathname "/files/reports/...").
-  const keyFromPath = (p) => {
-    const key = p.replace(/^\/+/, '');
-    if (key.startsWith('reports/')) return key;
-    const idx = key.indexOf('reports/');
-    return idx >= 0 ? key.slice(idx) : null;
-  };
-  try {
-    return keyFromPath(new URL(raw).pathname);
-  } catch (e) {
-    return keyFromPath(raw);
-  }
-}
-
-async function deleteTeacherReportFiles(env, teacherId) {
+async function deleteTeacherReportFiles(env, teacherId, origin) {
   if (!env.BUCKET) return;
   const { results } = await env.DB.prepare(
-    'SELECT r.images FROM reports r LEFT JOIN schedules s ON s.id=r.schedule_id WHERE r.teacher_id=? OR s.teacher_id=?',
+    `SELECT r.images FROM reports r LEFT JOIN schedules s ON s.id=r.schedule_id WHERE r.teacher_id=? OR s.teacher_id=?
+     UNION ALL
+     SELECT d.images FROM report_drafts d LEFT JOIN schedules s ON s.id=d.schedule_id WHERE d.teacher_id=? OR s.teacher_id=?`,
   )
-    .bind(teacherId, teacherId)
+    .bind(teacherId, teacherId, teacherId, teacherId)
     .all();
   const keys = new Set();
   for (const row of results || []) {
-    let images = [];
-    try {
-      images = JSON.parse(row.images || '[]');
-    } catch (e) {
-      images = [];
-    }
-    if (!Array.isArray(images)) continue;
-    for (const image of images) {
-      const key = getReportImageKey(image);
+    for (const image of reportImageEntries(row)) {
+      const key = getReportImageKey(image.url, origin);
       if (key) keys.add(key);
     }
+  }
+  if (!keys.size) return;
+  // A draft may share uploaded files with another teacher's report.
+  const retained = await env.DB.prepare(`
+    SELECT images FROM reports WHERE teacher_id<>?
+    UNION ALL SELECT images FROM report_drafts WHERE teacher_id<>?`).bind(teacherId, teacherId).all();
+  for (const row of retained.results) {
+    for (const image of reportImageEntries(row)) keys.delete(getReportImageKey(image.url, origin));
   }
   for (const key of keys) {
     await env.BUCKET.delete(key);
@@ -4068,7 +4072,7 @@ export default {
               if (tsnap.status)
                 logMeta.fields.push({ label: 'Status', value: tsnap.status });
             }
-            await deleteTeacherReportFiles(env, id);
+            await deleteTeacherReportFiles(env, id, url.origin);
             await env.DB.prepare(
               'DELETE FROM report_drafts WHERE teacher_id=? OR schedule_id IN (SELECT id FROM schedules WHERE teacher_id=?)',
             )
@@ -6153,6 +6157,7 @@ export default {
               content,
               absent,
               images,
+              image_groups,
               date,
               link,
               book,
@@ -6179,6 +6184,8 @@ export default {
             if (!schedRow) return err('Schedule not found', 404);
             if (schedRow.cancelled) return err('This class was cancelled and cannot be reported.', 409);
             if (Number(teacher_id) !== schedRow.teacher_id) return err('Schedule teacher changed', 409);
+            const imageData = await prepareReportImages(env, request, images, image_groups);
+            if (imageData.error) return err(imageData.error);
             const sid = schedRow.student_id;
             const submitted_at = new Date().toISOString();
             const charges = sid && !schedRow.trial
@@ -6191,7 +6198,7 @@ export default {
                 FROM schedules s WHERE s.id=? AND s.teacher_id=? AND s.student_id=?
                   AND s.trial=? AND s.cancelled=0
                   AND NOT EXISTS (SELECT 1 FROM reports WHERE schedule_id=s.id)`)
-              .bind(content || '', absent ? 1 : 0, JSON.stringify(sanitizeReportImages(images)),
+              .bind(content || '', absent ? 1 : 0, imageData.stored,
                 date || schedRow.date, submitted_at, sanitizeStoredLink(link), book || '', pages || '',
                 class_duration || '', absent ? absent_reason || '' : '',
                 absent && absent_reason === 'Other' ? absent_other || '' : '',
@@ -6243,7 +6250,7 @@ export default {
                 teacher_id,
                 content: content || '',
                 absent: absent ? 1 : 0,
-                images: sanitizeReportImages(images),
+                ...imageData.fields,
                 date,
                 submitted_at,
                 link: sanitizeStoredLink(link),
@@ -6270,7 +6277,7 @@ export default {
               body: {
                 content,
                 absent,
-                images,
+                ...imageData.fields,
                 date,
                 link,
                 book,
@@ -6324,6 +6331,7 @@ export default {
               content,
               absent,
               images,
+              image_groups,
               date,
               link,
               book,
@@ -6343,6 +6351,8 @@ export default {
               );
               if (!ownsSchedule) return forbidden();
             }
+            const imageData = await prepareReportImages(env, request, images, image_groups, true);
+            if (imageData.error) return err(imageData.error);
             const updated_at = new Date().toISOString();
             await env.DB.prepare(
               'INSERT INTO report_drafts (schedule_id, teacher_id, content, absent, images, date, link, book, pages, class_duration, absent_reason, absent_other, tracker_remarks, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(schedule_id, teacher_id) DO UPDATE SET content=excluded.content, absent=excluded.absent, images=excluded.images, date=excluded.date, link=excluded.link, book=excluded.book, pages=excluded.pages, class_duration=excluded.class_duration, absent_reason=excluded.absent_reason, absent_other=excluded.absent_other, tracker_remarks=excluded.tracker_remarks, updated_at=excluded.updated_at',
@@ -6352,7 +6362,7 @@ export default {
                 teacher_id,
                 content || '',
                 absent ? 1 : 0,
-                JSON.stringify(sanitizeReportImages(images)),
+                imageData.stored,
                 date || '',
                 sanitizeStoredLink(link),
                 book || '',
@@ -6378,7 +6388,7 @@ export default {
               body: {
                 content,
                 absent,
-                images,
+                ...imageData.fields,
                 date,
                 link,
                 book,
@@ -6434,6 +6444,7 @@ export default {
               content,
               absent,
               images,
+              image_groups,
               link,
               book,
               pages,
@@ -6442,6 +6453,8 @@ export default {
               absent_other,
               tracker_remarks,
             } = await request.json();
+            const imageData = await prepareReportImages(env, request, images, image_groups);
+            if (imageData.error) return err(imageData.error);
             const submitted_at = new Date().toISOString();
             await env.DB.prepare(
               'UPDATE reports SET content=?, absent=?, images=?, submitted_at=?, link=?, book=?, pages=?, class_duration=?, absent_reason=?, absent_other=?, tracker_remarks=? WHERE id=?',
@@ -6449,7 +6462,7 @@ export default {
               .bind(
                 content || '',
                 absent ? 1 : 0,
-                JSON.stringify(sanitizeReportImages(images)),
+                imageData.stored,
                 submitted_at,
                 sanitizeStoredLink(link),
                 book || '',
@@ -6485,7 +6498,7 @@ export default {
                   teacher_id: row.teacher_id,
                   content: content || '',
                   absent: absent ? 1 : 0,
-                  images: sanitizeReportImages(images),
+                  ...imageData.fields,
                   submitted_at,
                   link: sanitizeStoredLink(link),
                   book: book || '',
@@ -6507,7 +6520,7 @@ export default {
                 body: {
                   content,
                   absent,
-                  images,
+                  ...imageData.fields,
                   link,
                   book,
                   pages,
@@ -6644,7 +6657,7 @@ export default {
             const isProd = url.hostname === 'worker.educonnect.workers.dev';
             return json({
               url: isProd
-                ? `https://pub-c35adffb9f7e4748afc1fb60d8ab4c78.r2.dev/${key}`
+                ? `${REPORT_BUCKET_ORIGIN}/${key}`
                 : `${url.origin}/files/${key}`,
             });
           } catch (e) {

@@ -66,7 +66,9 @@ export function formatDateNice(str) {
 export function normalizeReport(r) {
   return {
     ...r,
-    images: Array.isArray(r.images) ? r.images : JSON.parse(r.images || '[]'),
+    // Tracker-only live updates omit images. Preserve the existing URLs and
+    // their category labels when DataContext merges that partial row.
+    ...(r.images === undefined ? {} : { images: Array.isArray(r.images) ? r.images : JSON.parse(r.images || '[]') }),
     absent: !!r.absent,
     link: r.link || '',
     book: r.book || '',

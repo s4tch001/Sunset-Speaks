@@ -34,6 +34,8 @@ function report(harness, id, date) {
     teacher_id: 1,
     date,
     content: 'Test lesson completed.',
+    images: ['reports/start.webp', 'reports/end.webp'],
+    image_groups: ['start', 'end'],
   });
 }
 

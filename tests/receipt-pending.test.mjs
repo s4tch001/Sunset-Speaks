@@ -32,7 +32,8 @@ function record(harness, id) {
 }
 
 function reportBody({ id, date }) {
-  return { schedule_id: id, date, teacher_id: 1, content: 'Test lesson complete.' };
+  return { schedule_id: id, date, teacher_id: 1, content: 'Test lesson complete.',
+    images: ['reports/start.webp', 'reports/end.webp'], image_groups: ['start', 'end'] };
 }
 
 function report(harness, lesson) {
@@ -81,7 +82,7 @@ test('two unfunded reports settle against a later ten-class purchase without dup
     assert.equal(usage[0].charged, 1);
   }
   assert.equal((await report(harness, lessons[0])).id, firstReport.id);
-  await harness.success('PUT', `/reports/${firstReport.id}`, { content: 'Updated report.' });
+  await harness.success('PUT', `/reports/${firstReport.id}`, { ...reportBody(lessons[0]), content: 'Updated report.' });
   assert.equal((await getReports(harness)).length, 2);
   assert.deepEqual(await capacity(harness), { balance: 8, reserved: 0, available: 8, pending_charges: 0 });
 });
@@ -163,7 +164,7 @@ test('trial, monthly, and historical usage-free reports create no pending packag
   const { lastInsertRowid: oldReport } = harness.database.prepare(`
     INSERT INTO reports (schedule_id, teacher_id, date) VALUES (?, 1, ?)
   `).run(old.id, date);
-  await harness.success('PUT', `/reports/${oldReport}`, { content: 'Legacy correction.' });
+  await harness.success('PUT', `/reports/${oldReport}`, { ...reportBody({}), content: 'Legacy correction.' });
   assert.equal((await report(harness, old)).id, oldReport);
   assert.equal(record(harness, old.id), undefined);
 
