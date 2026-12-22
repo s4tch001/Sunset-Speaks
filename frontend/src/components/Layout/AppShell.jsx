@@ -5,6 +5,7 @@ import MobileNav from './MobileNav.jsx';
 import HamburgerMenu from './HamburgerMenu.jsx';
 import Sidebar from './Sidebar.jsx';
 import { ReadinessProvider } from '../../context/ReadinessProvider.jsx';
+import TeacherReadiness from './TeacherReadiness.jsx';
 
 // Authenticated app frame — matches the legacy #app structure:
 // topbar / mobile-nav / hamburger / (sidebar + main). The routed page renders
@@ -20,6 +21,7 @@ export default function AppShell() {
       <ReadinessProvider>
         <Topbar />
         <MobileNav onHamburger={() => setHamOpen((o) => !o)} />
+        <TeacherReadiness />
         <HamburgerMenu open={hamOpen} onClose={() => setHamOpen(false)} />
         <div className="body-wrap">
           <Sidebar />

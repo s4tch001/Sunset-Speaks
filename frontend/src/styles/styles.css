@@ -4250,6 +4250,74 @@ textarea.form-control {
   .mobile-nav-tabs:not(.is-admin) .mobile-nav-label { display: none; }
 }
 
+.readiness-tab {
+  position: fixed;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  z-index: 2147483646;
+  width: 30px;
+  min-height: 52px;
+  border: 1px solid var(--border);
+  border-right: 0;
+  border-radius: var(--radius) 0 0 var(--radius);
+  box-shadow: var(--shadow);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 16px;
+  cursor: pointer;
+}
+.readiness-tab:hover { background: var(--accent-light); }
+@keyframes readiness-nudge {
+  0%, 60%, 100% { transform: translateX(0); }
+  75% { transform: translateX(-3px); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .readiness-tab[aria-expanded='false'] i { animation: readiness-nudge 3s ease-in-out infinite; }
+}
+.readiness-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  border: none;
+  background: transparent;
+  color: var(--text);
+}
+.readiness-dialog::backdrop { background: rgb(15 23 42 / 18%); }
+.readiness-panel {
+  position: absolute;
+  left: max(12px, env(safe-area-inset-left, 0px));
+  bottom: calc(12px + var(--safe-bottom));
+  width: min(360px, calc(100% - 54px - env(safe-area-inset-left, 0px)));
+  max-height: min(550px, calc(100% - 24px - var(--safe-top) - var(--safe-bottom)));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-lg);
+}
+.readiness-panel header, .readiness-group li, .readiness-group h3 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.readiness-panel header { padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.readiness-panel h2 { font-size: 17px; }
+.readiness-list { padding: 16px; overflow-y: auto; overscroll-behavior: contain; }
+.readiness-group + .readiness-group { margin-top: 20px; }
+.readiness-group h3 { justify-content: flex-start; font-size: 14px; gap: 7px; margin-bottom: 6px; }
+.readiness-group h3 span { width: 9px; height: 9px; border-radius: 50%; background: var(--text3); }
+.readiness-group h3 .is-ready { background: var(--green); }
+.readiness-group li { flex-wrap: wrap; padding: 8px 0; font-size: 14px; overflow-wrap: anywhere; }
+.readiness-group li + li { border-top: 1px solid var(--border2); }
+.readiness-group time, .readiness-list p { font-size: 12px; color: var(--text2); }
+
 /* Notification bell */
 .notif-bell-wrap {
   position: relative;
