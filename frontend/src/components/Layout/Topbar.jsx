@@ -1,5 +1,6 @@
 import { useAuth } from '../../context/AuthContext.jsx';
 import NotifBell from './NotifBell.jsx';
+import { ReadyToggle } from '../../context/ReadinessProvider.jsx';
 import ThemeToggle from './ThemeToggle.jsx';
 
 export default function Topbar() {
@@ -16,6 +17,7 @@ export default function Topbar() {
         </div>
       </div>
       <div className="topbar-right">
+        <ReadyToggle />
         <NotifBell />
         <ThemeToggle />
         <div className="topbar-user">

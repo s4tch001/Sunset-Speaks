@@ -2,6 +2,7 @@ import { NavLink } from '../../lib/router.jsx';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { visibleNavItems } from './navConfig.js';
 import NotifBell from './NotifBell.jsx';
+import { ReadyToggle } from '../../context/ReadinessProvider.jsx';
 
 // Bottom/top mobile tab bar — each tab is its own route (NavLink), so a refresh
 // stays on the current page. Matches legacy buildMobileNav classes.
@@ -18,6 +19,7 @@ export default function MobileNav({ onHamburger }) {
         {items.map((it) => (
           <NavLink
             key={it.id}
+            aria-label={it.mobileLabel}
             to={it.path}
             className={({ isActive }) =>
               'mobile-nav-tab' + (isActive ? ' active' : '')
@@ -30,6 +32,7 @@ export default function MobileNav({ onHamburger }) {
           </NavLink>
         ))}
       </div>
+      <ReadyToggle />
       <NotifBell />
     </div>
   );

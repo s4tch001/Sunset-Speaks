@@ -4,6 +4,7 @@ import Topbar from './Topbar.jsx';
 import MobileNav from './MobileNav.jsx';
 import HamburgerMenu from './HamburgerMenu.jsx';
 import Sidebar from './Sidebar.jsx';
+import { ReadinessProvider } from '../../context/ReadinessProvider.jsx';
 
 // Authenticated app frame — matches the legacy #app structure:
 // topbar / mobile-nav / hamburger / (sidebar + main). The routed page renders
@@ -16,15 +17,17 @@ export default function AppShell() {
       className="app"
       style={{ display: 'flex', flexDirection: 'column', height: '100vh' }}
     >
-      <Topbar />
-      <MobileNav onHamburger={() => setHamOpen((o) => !o)} />
-      <HamburgerMenu open={hamOpen} onClose={() => setHamOpen(false)} />
-      <div className="body-wrap">
-        <Sidebar />
-        <div className="main">
-          <Outlet />
+      <ReadinessProvider>
+        <Topbar />
+        <MobileNav onHamburger={() => setHamOpen((o) => !o)} />
+        <HamburgerMenu open={hamOpen} onClose={() => setHamOpen(false)} />
+        <div className="body-wrap">
+          <Sidebar />
+          <div className="main">
+            <Outlet />
+          </div>
         </div>
-      </div>
+      </ReadinessProvider>
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import { Fragment, useState } from 'react';
 import Modal from '../../components/ui/Modal.jsx';
+import { useReadiness } from '../../context/ReadinessProvider.jsx';
 import { dateToStr, parseDate } from '../../lib/format.js';
 import { sortSchedulesByTime } from '../../lib/scheduleHelpers.js';
 
@@ -30,6 +31,19 @@ export default function TeacherCalendarView({ year, month, schedules, reports, o
   const [dayDetail, setDayDetail] = useState(null); // { label, sessions }
   const [cancelledInfo, setCancelledInfo] = useState(null); // cancelled schedule
   const [noteInfo, setNoteInfo] = useState(null); // schedule whose admin note is shown
+  const { canOpenClass } = useReadiness();
+
+  const openClass = (s) => {
+    if (!canOpenClass()) return;
+    setDayDetail(null);
+    if (s.cancelled) setCancelledInfo(s);
+    else onSessionClick?.(s);
+  };
+  const onClassKey = (e, s) => {
+    if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault();
+    openClass(s);
+  };
 
   const statusClass = (sched) => {
     if (sched.cancelled) return 'cancelled'; // counts as reported
@@ -77,14 +91,9 @@ export default function TeacherCalendarView({ year, month, schedules, reports, o
         title={title}
         onClick={(e) => {
           e.stopPropagation();
-          setDayDetail(null);
-          // A cancelled class counts as reported — no report to file; show its info.
-          if (isCancelled) {
-            setCancelledInfo(s);
-            return;
-          }
-          if (onSessionClick) onSessionClick(s);
+          openClass(s);
         }}
+        onKeyDown={(e) => onClassKey(e, s)}
       >
         <span className="cal-event-time">{s.timeslot || ''}</span>
         <span
@@ -175,15 +184,8 @@ export default function TeacherCalendarView({ year, month, schedules, reports, o
         className={'tcal-card ' + st + (isToday ? ' is-today' : '')}
         role="button"
         tabIndex={0}
-        onClick={() => {
-          if (s.cancelled) setCancelledInfo(s);
-          else if (onSessionClick) onSessionClick(s);
-        }}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget || e.key !== 'Enter') return;
-          if (s.cancelled) setCancelledInfo(s);
-          else if (onSessionClick) onSessionClick(s);
-        }}
+        onClick={() => openClass(s)}
+        onKeyDown={(e) => onClassKey(e, s)}
       >
         <div className="tcal-datecol">
           <div className="tcal-dow">{d.toLocaleDateString('en-US', { weekday: 'short' })}</div>

@@ -4218,6 +4218,38 @@ textarea.form-control {
   margin-bottom: 10px;
 }
 
+.ready-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface2);
+  color: var(--text2);
+  font: 600 13px 'DM Sans', sans-serif;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ready-toggle i { font-size: 10px; }
+.ready-toggle[aria-pressed='true'] {
+  background: var(--green-light);
+  color: var(--text);
+  border-color: var(--green);
+}
+.ready-toggle[aria-pressed='true'] i { color: var(--green); }
+.ready-toggle:hover { border-color: var(--accent); }
+.ready-toggle:disabled { cursor: wait; }
+@media (max-width: 480px) {
+  .ready-toggle { font-size: 12px; padding: 8px; gap: 4px; }
+  .mobile-nav-tabs:not(.is-admin) .mobile-nav-tab:not(.active) .mobile-nav-label { display: none; }
+}
+@media (max-width: 360px) {
+  .mobile-nav-tabs:not(.is-admin) .mobile-nav-label { display: none; }
+}
+
 /* Notification bell */
 .notif-bell-wrap {
   position: relative;
