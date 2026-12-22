@@ -2,6 +2,54 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createWorkerHarness } from './worker-harness.mjs';
 
+test('manual picker and Worker enforce the selected receipt even with another funded receipt', async (t) => {
+  const { database, success, request } = await createWorkerHarness(t);
+  database.exec(`
+    INSERT INTO class_transactions
+      (id, student_id, receipt_no, type, total_classes, remaining_classes)
+    VALUES
+      (1, 1, '2026-010', 'purchase', 8, 6),
+      (2, 1, '2026-010', 'manual', -3, -3),
+      (3, 1, '2026-020', 'purchase', 20, 20);
+    INSERT INTO schedules (id, teacher_id, student_id, student, date, timeslot)
+      VALUES (1, 1, 1, 'Test Student', '2026-05-01', '14:00 - 14:25');
+    INSERT INTO class_usage (transaction_id, schedule_id, date, time, charged)
+      VALUES (3, 1, '2026-05-01', '14:00 - 14:25', 0);
+  `);
+  const previousWindow = globalThis.window;
+  globalThis.window = { location: { search: '', hostname: 'localhost' } };
+  t.after(() => { globalThis.window = previousWindow; });
+  const { getStudentReceipts } = await import('../frontend/src/lib/receipts.js');
+  const { buildCardModel, manualDeductionError } = await import('../frontend/src/lib/receiptCard.js');
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const { pathname, search } = new URL(url);
+    return Response.json(await success('GET', pathname + search));
+  });
+  const { numbers, transactions } = await getStudentReceipts(1);
+  assert.deepEqual(numbers, ['2026-020', '2026-010']);
+  const selected = buildCardModel(transactions, '2026-010', 'Test Student', []);
+  const other = buildCardModel(transactions, '2026-020', 'Test Student', []);
+  assert.equal(selected.remainingDisplay, 3);
+  assert.equal(other.remainingDisplay, 20);
+  assert.equal(manualDeductionError(other, 19), '');
+  assert.ok(manualDeductionError(other, 20));
+  assert.ok(manualDeductionError(null, 1));
+  assert.ok(manualDeductionError(buildCardModel(transactions, '2026-999', '', []), 1));
+  assert.ok(manualDeductionError(selected, 4));
+  assert.equal(manualDeductionError(selected, 3), '');
+
+  const debit = { type: 'manual', student_id: 1, receipt_no: '2026-010', total_classes: -3 };
+  const path = '/class-transactions';
+  assert.equal((await request('POST', path, { ...debit, total_classes: -4 })).status, 409);
+  await success('POST', path, debit);
+  assert.equal((await request('POST', path, { ...debit, total_classes: -1 })).status, 409);
+  const refreshed = (await getStudentReceipts(1)).transactions;
+  const exhausted = buildCardModel(refreshed, '2026-010', '', []);
+  assert.equal(exhausted.remainingDisplay, 0);
+  assert.ok(manualDeductionError(exhausted, 1));
+  assert.equal(buildCardModel(refreshed, '2026-020', '', []).remainingDisplay, 20);
+});
+
 test('receipt reads preserve signed history and flag exhausted legacy receipts', async (t) => {
   const { database, success } = await createWorkerHarness(t);
   database.exec(`
