@@ -1645,9 +1645,25 @@ textarea.form-control {
   flex-wrap: wrap;
 }
 .upload-action-hint {
-  color: var(--text3);
+  color: var(--text2);
   font-size: 13px;
 }
+.report-upload-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  margin-top: 10px;
+}
+.report-upload-actions .btn {
+  white-space: normal;
+  padding: 10px 6px;
+  min-height: 44px;
+  justify-content: center;
+}
+.report-required { color: var(--red); }
+.report-image-group { margin-top: 16px; }
+.report-image-group h4 { color: var(--text2); font-size: 13px; font-weight: 700; }
+.report-image-group .upload-preview { margin-top: 0; gap: 14px; padding: 10px 8px 4px 0; }
+.report-image-open { display: block; border: 0; border-radius: 8px; background: none; }
 .image-upload-modal {
   max-width: 560px;
 }

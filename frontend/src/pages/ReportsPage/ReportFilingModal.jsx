@@ -10,6 +10,8 @@ import { sanitizeReportHtml, imageToWebP } from '../../lib/format.js';
 import { stripReportHtml, normalizeSafeUrl } from '../../lib/reportHelpers.js';
 import { getDefaultClassDuration } from '../../lib/scheduleHelpers.js';
 import { getHistory, pushHistory } from '../../lib/inputHistory.js';
+import { REPORT_IMAGE_LABELS, REPORT_IMAGE_LIMIT, reportImageEntries, reportImageFields } from '../../lib/reportImages.js';
+import ReportImagePreview from './ReportImagePreview.jsx';
 
 // Free-text report fields that remember past entries (browser-like autofill via
 // <datalist>). Excludes Link and the Lesson Memo & Feedback editor by design.
@@ -38,7 +40,10 @@ export default function ReportFilingModal({ open, onClose, session }) {
   const [link, setLink] = useState('');
   const [images, setImages] = useState([]);
   const [uploadStatus, setUploadStatus] = useState('');
-  const [uploadOpen, setUploadOpen] = useState(false);
+  const [uploadGroup, setUploadGroup] = useState('');
+  const [uploading, setUploading] = useState(false);
+  const uploadVersion = useRef(0);
+  const uploadOpen = !!uploadGroup;
   const [dragActive, setDragActive] = useState(false);
   // Per-field autofill suggestions (localStorage), refreshed on open and after submit.
   const [history, setHistory] = useState({});
@@ -92,6 +97,9 @@ export default function ReportFilingModal({ open, onClose, session }) {
 
   // Populate the form on open (draft takes precedence over a filed report).
   useEffect(() => {
+    uploadVersion.current++;
+    setUploading(false);
+    setUploadGroup('');
     if (!open || !session) return;
     aiRequestVersionRef.current += 1;
     aiRequestInFlightRef.current = false;
@@ -104,7 +112,7 @@ export default function ReportFilingModal({ open, onClose, session }) {
     setPages(src.pages || '');
     setClassDuration(src.class_duration || getDefaultClassDuration(session.timeslot));
     setLink(src.link || '');
-    setImages(Array.isArray(src.images) ? src.images.slice() : []);
+    setImages(reportImageEntries(src));
     setUploadStatus('');
     setBusy(false);
     setSavingDraft(false);
@@ -194,28 +202,39 @@ export default function ReportFilingModal({ open, onClose, session }) {
   };
 
   const handleFiles = async (fileList) => {
+    if (!uploadGroup || uploading) return;
     const files = Array.from(fileList || []).filter((f) => /^image\//i.test(f.type) || /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif)$/i.test(f.name || ''));
     if (!files.length) {
       toast('Please choose image files.');
       return;
     }
+    if (images.length + files.length > REPORT_IMAGE_LIMIT) {
+      toast(`Use up to ${REPORT_IMAGE_LIMIT} images per report. You can add ${REPORT_IMAGE_LIMIT - images.length} more.`, 'warning');
+      return;
+    }
+    const version = ++uploadVersion.current;
+    setUploading(true);
     setUploadStatus(`Converting and uploading ${files.length} image(s)...`);
     let uploaded = 0;
     for (const f of files) {
       try {
         const webp = await imageToWebP(f);
+        if (version !== uploadVersion.current) return;
         const url = await uploadFile(webp);
-        setImages((prev) => [...prev, url]);
+        if (version !== uploadVersion.current) return;
+        setImages((prev) => [...prev, { url, group: uploadGroup }]);
         uploaded++;
         setUploadStatus(`Uploaded ${uploaded}/${files.length}...`);
       } catch (err) {
+        if (version !== uploadVersion.current) return;
         toast((f.name || 'image') + ': ' + (err.message || 'upload failed'));
       }
     }
+    setUploading(false);
     setUploadStatus(`${uploaded} image(s) uploaded`);
     if (uploaded) {
       toast(`${uploaded} image(s) uploaded`);
-      clearErr('images');
+      clearErr(uploadGroup);
     }
   };
 
@@ -258,7 +277,7 @@ export default function ReportFilingModal({ open, onClose, session }) {
     document.addEventListener('paste', onDocPaste);
     return () => document.removeEventListener('paste', onDocPaste);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uploadOpen]);
+  }, [uploadGroup, uploading, images.length]);
 
   // Keep Escape scoped to the feedback composer so it does not also close the report
   // composer underneath it.
@@ -281,7 +300,7 @@ export default function ReportFilingModal({ open, onClose, session }) {
     const onKey = (e) => {
       if (e.key === 'Escape') {
         e.stopImmediatePropagation();
-        setUploadOpen(false);
+        setUploadGroup('');
         setDragActive(false);
       }
     };
@@ -299,7 +318,7 @@ export default function ReportFilingModal({ open, onClose, session }) {
     class_duration: classDuration.trim(),
     absent_reason: absent ? absentReason : '',
     absent_other: absent && absentReason === 'Other' ? absentOther.trim() : '',
-    images: images.slice(),
+    ...reportImageFields(images),
     link: normalizedLink,
     tracker_remarks: absent ? '50' : '100',
     date: session.date,
@@ -413,7 +432,8 @@ export default function ReportFilingModal({ open, onClose, session }) {
       book: !book.trim(),
       pages: !pages.trim(),
       classDuration: !classDuration.trim(),
-      images: !images.length,
+      start: !images.some((item) => item.group === 'start'),
+      end: !images.some((item) => item.group === 'end'),
       content: !absent && !reportText,
       absentReason: absent && !absentReason,
       absentOther: absent && absentReason === 'Other' && !absentOther.trim(),
@@ -423,8 +443,8 @@ export default function ReportFilingModal({ open, onClose, session }) {
       toast('Please complete the highlighted required fields.');
       return;
     }
-    if (err.images) {
-      toast('Please upload at least one image.');
+    if (err.start || err.end) {
+      toast('Please upload screenshots for both Start of the Class and End of the Class.');
       return;
     }
     if (err.content) {
@@ -558,15 +578,21 @@ export default function ReportFilingModal({ open, onClose, session }) {
             </div>
           </div>
           <div className="form-group">
-            <label>Images</label>
+            <label>Class screenshots</label>
+            <p className="upload-action-hint">Start and End are required. Others is optional. Up to 30 images total.</p>
             {uploadStatus && (
               <div style={{ fontSize: 13, color: 'var(--text2)', marginBottom: 6 }}>{uploadStatus}</div>
             )}
-            <div className="upload-action-row">
-              <button type="button" className={'btn btn-secondary' + (errors.images ? ' required-error' : '')} onClick={() => setUploadOpen(true)}>
-                <i className="fa-solid fa-images" aria-hidden="true"></i> Upload Images
-              </button>
-              <span className="upload-action-hint">Drop, choose, or paste — PNG, JPG, GIF, WebP</span>
+            <div className="upload-action-row report-upload-actions">
+              {['start', 'end', 'others'].map((group) => (
+                <button key={group} type="button" disabled={uploading || busy || savingDraft}
+                  className={'btn btn-secondary' + (errors[group] ? ' required-error' : '')}
+                  onClick={() => { setUploadStatus(''); setUploadGroup(group); }}>
+                  <i className="fa-solid fa-images" aria-hidden="true" />
+                  {REPORT_IMAGE_LABELS[group]}
+                  {group !== 'others' && <span className="report-required">*</span>}
+                </button>
+              ))}
               <input
                 ref={fileRef}
                 type="file"
@@ -579,24 +605,7 @@ export default function ReportFilingModal({ open, onClose, session }) {
                 }}
               />
             </div>
-            <div className="upload-preview">
-              {images.map((url, idx) => (
-                <div className="upload-thumb-wrap" key={idx}>
-                  <img className="upload-thumb" src={url} alt={`Report image ${idx + 1}`} onClick={() => setLightbox(url)} />
-                  <button
-                    type="button"
-                    className="upload-thumb-remove"
-                    aria-label="Remove image"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeImage(idx);
-                    }}
-                  >
-                    <i className="fa-solid fa-xmark" aria-hidden="true"></i>
-                  </button>
-                </div>
-              ))}
-            </div>
+            <ReportImagePreview entries={images} onImageClick={setLightbox} onRemove={removeImage} />
           </div>
           <div className="form-group">
             <label>Mark Student as Absent?</label>
@@ -653,18 +662,18 @@ export default function ReportFilingModal({ open, onClose, session }) {
           <button className="btn btn-secondary" onClick={onClose}>
             Cancel
           </button>
-          <button className="btn btn-outline" onClick={saveDraft} disabled={savingDraft}>
+          <button className="btn btn-outline" onClick={saveDraft} disabled={savingDraft || uploading || busy}>
             {savingDraft ? 'Saving...' : 'Save Draft'}
           </button>
-          <button className="btn btn-primary" onClick={submit} disabled={busy}>
+          <button className="btn btn-primary" onClick={submit} disabled={busy || uploading || savingDraft}>
             {busy ? 'Submitting...' : 'Submit Report'}
           </button>
         </div>
       </Modal>
       <Modal
         open={uploadOpen}
-        onClose={() => { setUploadOpen(false); setDragActive(false); }}
-        title="Upload Images"
+        onClose={() => { setUploadGroup(''); setDragActive(false); }}
+        title={REPORT_IMAGE_LABELS[uploadGroup]}
         maxWidth="560px"
       >
         <div className="modal-body">
@@ -692,27 +701,10 @@ export default function ReportFilingModal({ open, onClose, session }) {
             </div>
           </div>
           {uploadStatus && <div className="image-upload-status show">{uploadStatus}</div>}
-          <div className="upload-preview image-upload-preview">
-            {images.map((url, idx) => (
-              <div className="upload-thumb-wrap" key={idx}>
-                <img className="upload-thumb" src={url} alt={`Report image ${idx + 1}`} onClick={() => setLightbox(url)} />
-                <button
-                  type="button"
-                  className="upload-thumb-remove"
-                  aria-label="Remove image"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    removeImage(idx);
-                  }}
-                >
-                  <i className="fa-solid fa-xmark" aria-hidden="true"></i>
-                </button>
-              </div>
-            ))}
-          </div>
+          <ReportImagePreview entries={images} only={uploadGroup} onImageClick={setLightbox} onRemove={removeImage} />
         </div>
         <div className="modal-footer">
-          <button className="btn btn-secondary" onClick={() => { setUploadOpen(false); setDragActive(false); }}>
+          <button className="btn btn-secondary" onClick={() => { setUploadGroup(''); setDragActive(false); }}>
             Done
           </button>
         </div>
