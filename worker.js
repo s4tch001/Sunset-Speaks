@@ -55,6 +55,20 @@ export class NotifHub {
       this.state.acceptWebSocket(server, tags.length ? tags : ['admin']);
       return new Response(null, { status: 101, webSocket: client });
     }
+    // Private event webhook, reachable only through the Worker binding. The
+    // browser cannot select the audience or post events to the hub.
+    if (url.pathname === '/webhooks/teacher-readiness' && request.method === 'POST') {
+      const { row, notices } = await request.json();
+      this.deliver(syncAudience(row.id), {
+        kind: 'sync', resource: 'teacher-readiness', action: 'upsert', id: row.id, row,
+      });
+      for (const n of notices) {
+        this.deliver(['admin:' + n.admin_id], {
+          kind: 'notif', id: n.id, message: n.message, type: 'info', created_at: row.changed_at,
+        });
+      }
+      return new Response('ok');
+    }
     if (url.pathname === '/broadcast' && request.method === 'POST') {
       let payload = {};
       try {
@@ -63,18 +77,18 @@ export class NotifHub {
       const audiences = Array.isArray(payload.audiences)
         ? payload.audiences
         : [];
-      const data = JSON.stringify(payload.data || {});
-      for (const ws of this.state.getWebSockets()) {
-        const tags = this.state.getTags(ws);
-        if (tags.some((t) => audiences.includes(t))) {
-          try {
-            ws.send(data);
-          } catch (e) {}
-        }
-      }
+      this.deliver(audiences, payload.data || {});
       return new Response('ok');
     }
     return new Response('Not found', { status: 404 });
+  }
+  deliver(audiences, payload) {
+    const data = JSON.stringify(payload);
+    for (const ws of this.state.getWebSockets()) {
+      if (this.state.getTags(ws).some((t) => audiences.includes(t))) {
+        try { ws.send(data); } catch (e) {}
+      }
+    }
   }
   webSocketMessage(ws, message) {
     // Lightweight heartbeat so clients can keep the connection warm.
@@ -200,6 +214,70 @@ async function createNotification(
     .bind(message, type, student_name, teacher_id, admin_id)
     .run();
   return res.meta.last_row_id;
+}
+
+async function ensureReadinessSchema(env) {
+  if (env._readinessSchemaReady) return;
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS teacher_readiness (
+    teacher_id INTEGER PRIMARY KEY REFERENCES teachers(id) ON DELETE CASCADE,
+    ready INTEGER NOT NULL DEFAULT 0, changed_at TEXT NOT NULL, change_id TEXT NOT NULL
+  )`).run();
+  env._readinessSchemaReady = true;
+}
+
+function readinessQuery(env, auth) {
+  const query = env.DB.prepare(`
+    SELECT t.id, t.fullname, COALESCE(r.ready, 0) AS ready, r.changed_at
+      FROM teachers t LEFT JOIN teacher_readiness r ON r.teacher_id=t.id
+     WHERE t.status='Active' ${isAdmin(auth) ? '' : 'AND t.id=?'}
+     ORDER BY t.fullname COLLATE NOCASE, t.id`);
+  return isAdmin(auth) ? query : query.bind(auth.id);
+}
+
+async function teacherReadiness(request, env, auth) {
+  await ensureReadinessSchema(env);
+  if (request.method === 'GET') return json((await readinessQuery(env, auth).all()).results);
+  if (request.method !== 'PUT') return err('Method not allowed', 405);
+  if (auth.role !== 'teacher') return forbidden();
+  const body = await request.json().catch(() => null);
+  if (typeof body?.ready !== 'boolean') return err('Choose Ready or Not ready.');
+  if (body.teacher_id != null && Number(body.teacher_id) !== auth.id) return forbidden();
+
+  await ensureNotificationsSchema(env);
+  const changedAt = new Date().toISOString();
+  const changeId = crypto.randomUUID();
+  // The unique change ID ties the notification insert to this transition.
+  // Two tabs checking in together produce just one set of admin notifications.
+  const [change, notices, current] = await env.DB.batch([
+    env.DB.prepare(`
+      INSERT INTO teacher_readiness (teacher_id, ready, changed_at, change_id)
+      SELECT id, ?, ?, ? FROM teachers WHERE id=? AND status='Active'
+      ON CONFLICT(teacher_id) DO UPDATE SET ready=excluded.ready,
+        changed_at=excluded.changed_at, change_id=excluded.change_id
+      WHERE teacher_readiness.ready<>excluded.ready
+      RETURNING teacher_id`).bind(body.ready ? 1 : 0, changedAt, changeId, auth.id),
+    env.DB.prepare(`
+      INSERT INTO notifications (message, teacher_id, admin_id)
+      SELECT t.fullname || ' is Ready · ' || ?, 0, a.id
+        FROM teacher_readiness r JOIN teachers t ON t.id=r.teacher_id CROSS JOIN admins a
+       WHERE r.teacher_id=? AND r.change_id=? AND r.ready=1 AND a.status='Active'
+      RETURNING id, admin_id, message`).bind(phDateTimeLabel(changedAt) + ' PHT', auth.id, changeId),
+    readinessQuery(env, auth),
+  ]);
+  const row = current.results[0];
+  if (!row) return forbidden();
+  if (change.results.length && env.NOTIF_HUB) {
+    // D1 has already committed. A disconnected hub must not undo a check-in.
+    try {
+      const hub = env.NOTIF_HUB.get(env.NOTIF_HUB.idFromName('global'));
+      await hub.fetch('https://do/webhooks/teacher-readiness', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ row, notices: notices.results }),
+      });
+    } catch (e) { console.error('Teacher readiness webhook failed', e.message); }
+  }
+  return json(row);
 }
 
 // ── ADMIN PERMISSIONS ────────────────────────────────────────────────────────
@@ -3800,6 +3878,8 @@ export default {
           }
         }
 
+        if (path === '/teacher-readiness') return await teacherReadiness(request, env, auth);
+
         // ── TEACHERS ─────────────────────────────────────────────────────────────
         if (path === '/teachers') {
           await ensureAccountSchema(env);
@@ -3926,6 +4006,8 @@ export default {
               await clearLoginFailuresForUsername(env, safeUsername);
             }
             if (safeStatus !== 'Active') {
+              await ensureReadinessSchema(env);
+              await env.DB.prepare('DELETE FROM teacher_readiness WHERE teacher_id=?').bind(id).run();
               await env.DB.prepare(
                 "DELETE FROM sessions WHERE role='teacher' AND user_id=?",
               )
