@@ -25,6 +25,7 @@ export default function NotifBell() {
   useEffect(() => {
     if (!open) return;
     const onDocClick = (e) => {
+      if (e.target.closest?.('.readiness-tab, .readiness-dialog')) return;
       if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
     };
     document.addEventListener('click', onDocClick);

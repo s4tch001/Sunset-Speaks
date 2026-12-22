@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { LazyMotion, domAnimation, m, useReducedMotion } from 'framer-motion';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useReadinessList } from '../../context/ReadinessProvider.jsx';
 
@@ -38,6 +39,7 @@ function TeacherGroup({ title, teachers, ready }) {
 
 function ReadinessDialog({ onClose }) {
   const dialog = useRef(null);
+  const reduceMotion = useReducedMotion();
   const { rows, failed, refresh } = useReadinessList(true);
   useEffect(() => {
     const node = dialog.current;
@@ -51,24 +53,29 @@ function ReadinessDialog({ onClose }) {
       onKeyDown={(e) => { if (e.key === 'Escape') e.stopPropagation(); }}
       onCancel={(e) => { e.preventDefault(); onClose(); }}
       onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="readiness-panel">
-        <header>
-          <h2 id="readiness-title">Teacher readiness</h2>
-          <button type="button" className="modal-close" onClick={onClose} aria-label="Close teacher readiness">
-            <i className="fa-solid fa-xmark" aria-hidden="true" />
-          </button>
-        </header>
-        <div className="readiness-list" aria-live="polite">
-          {failed ? (
-            <p>Could not load teachers. <button type="button" className="btn btn-sm btn-secondary" onClick={refresh}>Retry</button></p>
-          ) : !rows ? <p>Loading teachers…</p> : (
-            <>
-              <TeacherGroup title="Ready" teachers={rows.filter((t) => t.ready)} ready />
-              <TeacherGroup title="Not ready" teachers={rows.filter((t) => !t.ready)} />
-            </>
-          )}
-        </div>
-      </div>
+      <LazyMotion features={domAnimation}>
+        <m.div className="readiness-panel"
+          initial={reduceMotion ? false : { x: '110%', opacity: 0 }}
+          animate={{ x: 0, opacity: 1 }}
+          transition={{ duration: 0.3, ease: 'easeOut' }}>
+          <header>
+            <h2 id="readiness-title">Teacher readiness</h2>
+            <button type="button" className="modal-close" onClick={onClose} aria-label="Close teacher readiness">
+              <i className="fa-solid fa-xmark" aria-hidden="true" />
+            </button>
+          </header>
+          <div className="readiness-list" aria-live="polite">
+            {failed ? (
+              <p>Could not load teachers. <button type="button" className="btn btn-sm btn-secondary" onClick={refresh}>Retry</button></p>
+            ) : !rows ? <p>Loading teachers…</p> : (
+              <>
+                <TeacherGroup title="Ready" teachers={rows.filter((t) => t.ready)} ready />
+                <TeacherGroup title="Not ready" teachers={rows.filter((t) => !t.ready)} />
+              </>
+            )}
+          </div>
+        </m.div>
+      </LazyMotion>
       <EdgeToggle open onClick={onClose} />
     </dialog>
   );

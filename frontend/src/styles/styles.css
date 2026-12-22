@@ -4273,15 +4273,15 @@ textarea.form-control {
   right: 0;
   transform: translateY(-50%);
   z-index: 2147483646;
-  width: 30px;
-  min-height: 52px;
+  width: 26px;
+  min-height: 44px;
   border: 1px solid var(--border);
   border-right: 0;
   border-radius: var(--radius) 0 0 var(--radius);
   box-shadow: var(--shadow);
   background: var(--surface);
   color: var(--accent);
-  font-size: 16px;
+  font-size: 14px;
   cursor: pointer;
 }
 .readiness-tab:hover { background: var(--accent-light); }
@@ -4306,9 +4306,9 @@ textarea.form-control {
 .readiness-dialog::backdrop { background: rgb(15 23 42 / 18%); }
 .readiness-panel {
   position: absolute;
-  left: max(12px, env(safe-area-inset-left, 0px));
+  right: max(38px, calc(26px + env(safe-area-inset-right, 0px)));
   bottom: calc(12px + var(--safe-bottom));
-  width: min(360px, calc(100% - 54px - env(safe-area-inset-left, 0px)));
+  width: min(360px, calc(100% - 50px - env(safe-area-inset-right, 0px)));
   max-height: min(550px, calc(100% - 24px - var(--safe-top) - var(--safe-bottom)));
   display: flex;
   flex-direction: column;
@@ -4317,6 +4317,14 @@ textarea.form-control {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow-lg);
+}
+@media (max-width: 600px) {
+  .readiness-panel {
+    inset: 0;
+    margin: auto;
+    width: min(360px, calc(100% - 76px));
+    height: fit-content;
+  }
 }
 .readiness-panel header, .readiness-group li, .readiness-group h3 {
   display: flex;
