@@ -24,6 +24,7 @@ export function NotificationsProvider({ children }) {
   const showConfirm = useConfirm();
 
   const [{ notifs, unreadCount }, setFeed] = useState({ notifs: [], unreadCount: 0 });
+  const [socketConnected, setSocketConnected] = useState(false);
   const feedRef = useRef(null);
 
   const socketRef = useRef(null);
@@ -37,6 +38,7 @@ export function NotificationsProvider({ children }) {
 
   useEffect(() => {
     setFeed({ notifs: [], unreadCount: 0 });
+    setSocketConnected(false);
     connectedBeforeRef.current = false;
     if (!user || !token) return;
     const feed = createNotificationFeed(apiFetch, setFeed, () => toast('Unable to update notifications.'));
@@ -50,12 +52,21 @@ export function NotificationsProvider({ children }) {
         pingTimerRef.current = null;
       }
     };
+    let pendingPingAt = 0;
     const startPing = () => {
       stopPing();
+      pendingPingAt = 0;
       pingTimerRef.current = setInterval(() => {
         try {
-          if (socketRef.current && socketRef.current.readyState === 1)
-            socketRef.current.send('ping');
+          const ws = socketRef.current;
+          if (ws?.readyState !== 1) return;
+          if (pendingPingAt && Date.now() - pendingPingAt >= 60_000) {
+            setSocketConnected(false);
+            ws.close();
+          } else {
+            pendingPingAt ||= Date.now();
+            ws.send('ping');
+          }
         } catch (e) {}
       }, 30000);
     };
@@ -74,7 +85,7 @@ export function NotificationsProvider({ children }) {
       }
     };
     const scheduleReconnect = () => {
-      if (closedByUsRef.current || reconnectTimerRef.current) return;
+      if (closedByUsRef.current || reconnectTimerRef.current || !navigator.onLine) return;
       reconnectTimerRef.current = setTimeout(() => {
         reconnectTimerRef.current = null;
         connect();
@@ -83,7 +94,7 @@ export function NotificationsProvider({ children }) {
     };
     const connect = () => {
       closeSocket();
-      if (closedByUsRef.current) return;
+      if (closedByUsRef.current || !navigator.onLine) return;
       try {
         const ws = new WebSocket(
           WS_BASE + '/ws?token=' + encodeURIComponent(token),
@@ -94,6 +105,7 @@ export function NotificationsProvider({ children }) {
           startPing();
           // Readiness may have loaded before the first socket was listening.
           emitRealtime('socket-open');
+          setSocketConnected(true);
           // Only re-read D1 on a RECONNECT (catch anything missed offline).
           if (connectedBeforeRef.current) {
             loadNotifs();
@@ -102,7 +114,10 @@ export function NotificationsProvider({ children }) {
           connectedBeforeRef.current = true;
         };
         ws.onmessage = (ev) => {
-          if (ev.data === 'pong') return;
+          if (ev.data === 'pong') {
+            pendingPingAt = 0;
+            return;
+          }
           let data;
           try {
             data = JSON.parse(ev.data);
@@ -121,6 +136,7 @@ export function NotificationsProvider({ children }) {
           }
         };
         ws.onclose = () => {
+          setSocketConnected(false);
           stopPing();
           scheduleReconnect();
         };
@@ -135,10 +151,22 @@ export function NotificationsProvider({ children }) {
     };
 
     // initNotifications: single load, then open socket.
+    const onOffline = () => {
+      setSocketConnected(false);
+      stopPing();
+    };
+    const onOnline = () => {
+      reconnectDelayRef.current = 2000;
+      connect();
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
     loadNotifs();
     connect();
 
     return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
       feed.dispose();
       feedRef.current = null;
       closedByUsRef.current = true;
@@ -167,6 +195,7 @@ export function NotificationsProvider({ children }) {
   const value = {
     notifs,
     unreadCount,
+    socketConnected,
     bellVisible: !!user,
     markRead,
     markAllRead,

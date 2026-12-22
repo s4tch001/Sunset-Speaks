@@ -29,6 +29,9 @@ function err(msg, status = 400) {
 }
 
 // ── Durable Object: real-time notification hub ───────────────────────────────
+const READINESS_HEARTBEAT_TIMEOUT = 120_000;
+const READINESS_DISCONNECT_GRACE = 60_000;
+const READINESS_PRESENCE_KEY = 'teacher-readiness-presence';
 // Holds the live WebSocket connections and fans out pushed notifications, so the
 // app no longer needs to poll D1 for new notifications. Uses the WebSocket
 // hibernation API (SQLite-backed DO) so it stays cheap and free-tier eligible.
@@ -36,6 +39,7 @@ export class NotifHub {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+    this.presenceQueue = Promise.resolve();
   }
   async fetch(request) {
     const url = new URL(request.url);
@@ -54,21 +58,34 @@ export class NotifHub {
       const server = pair[1];
       // Tag the socket with its audiences so broadcast() can target it.
       this.state.acceptWebSocket(server, tags.length ? tags : ['admin']);
+      const teacherId = this.teacherSocketId(server);
+      if (teacherId) server.serializeAttachment({ lastSeen: Date.now() });
+      // Initialize existing Ready rows once, including teachers who were Ready
+      // before presence tracking was introduced.
+      await this.trackConnection(teacherId, server).catch((error) => console.error('Readiness connection tracking failed', error.message));
       return new Response(null, { status: 101, webSocket: client });
     }
     // Private event webhook, reachable only through the Worker binding. The
     // browser cannot select the audience or post events to the hub.
     if (url.pathname === '/webhooks/teacher-readiness' && request.method === 'POST') {
-      const { row, notices } = await request.json();
-      this.deliver(syncAudience(row.id), {
-        kind: 'sync', resource: 'teacher-readiness', action: 'upsert', id: row.id, row,
+      const { teacherId, ready } = await request.json();
+      if (!Number.isSafeInteger(teacherId) || teacherId <= 0 || typeof ready !== 'boolean') return err('Invalid readiness change');
+      return this.withPresence(async () => {
+        const leases = await this.loadPresence();
+        // Arm before committing Ready in D1, so a crash cannot leave a newly
+        // checked-in teacher without a durable expiration deadline.
+        if (ready) {
+          leases[teacherId] = Date.now() + READINESS_HEARTBEAT_TIMEOUT;
+          await this.savePresence(leases);
+        }
+        const result = await changeTeacherReadiness(this.env, teacherId, ready);
+        if (!ready || !result.row) {
+          delete leases[teacherId];
+          await this.savePresence(leases);
+        }
+        this.deliverReadiness(result);
+        return result.row ? json(result.row) : forbidden();
       });
-      for (const n of notices) {
-        this.deliver(['admin:' + n.admin_id], {
-          kind: 'notif', id: n.id, message: n.message, type: 'info', created_at: row.changed_at,
-        });
-      }
-      return new Response('ok');
     }
     if (url.pathname === '/broadcast' && request.method === 'POST') {
       let payload = {};
@@ -91,23 +108,131 @@ export class NotifHub {
       }
     }
   }
+  deliverReadiness({ row, notices, changed }) {
+    if (!changed || !row) return;
+    this.deliver(syncAudience(row.id), {
+      kind: 'sync', resource: 'teacher-readiness', action: 'upsert', id: row.id, row,
+    });
+    for (const n of notices) {
+      this.deliver(['admin:' + n.admin_id], {
+        kind: 'notif', id: n.id, message: n.message, type: 'info', created_at: row.changed_at,
+      });
+    }
+  }
+  // Serialize readiness changes and alarms across asynchronous D1 operations.
+  withPresence(callback) {
+    const task = this.presenceQueue.then(callback);
+    this.presenceQueue = task.catch(() => {});
+    return task;
+  }
+  teacherSocketId(ws) {
+    const tag = this.state.getTags(ws).find((value) => /^teacher:\d+$/.test(value));
+    return tag ? Number(tag.slice(8)) : 0;
+  }
+  teacherSockets(teacherId, excluding) {
+    return this.state.getWebSockets('teacher:' + teacherId).filter((ws) =>
+      ws !== excluding && ws.readyState === 1 && !ws.deserializeAttachment()?.closed);
+  }
+  trackConnection(teacherId, connectingSocket) {
+    return this.withPresence(async () => {
+      const leases = await this.loadPresence();
+      if (teacherId && leases[teacherId]) {
+        const now = Date.now();
+        // A reconnect cannot revive an expired check-in if the scheduled alarm
+        // has not run yet. Other active tabs can still keep the check-in alive.
+        const otherLastSeen = Math.max(0, ...this.teacherSockets(teacherId, connectingSocket)
+          .map((ws) => ws.deserializeAttachment()?.lastSeen || 0));
+        if (leases[teacherId] <= now && otherLastSeen + READINESS_HEARTBEAT_TIMEOUT <= now) {
+          const result = await changeTeacherReadiness(this.env, teacherId, false, { automatic: true });
+          this.deliverReadiness(result);
+          delete leases[teacherId];
+        } else {
+          leases[teacherId] = now + READINESS_HEARTBEAT_TIMEOUT;
+        }
+        await this.savePresence(leases);
+      }
+    });
+  }
+  async loadPresence() {
+    const stored = await this.state.storage.get(READINESS_PRESENCE_KEY);
+    if (stored) return stored;
+    await ensureReadinessSchema(this.env);
+    const { results } = await this.env.DB.prepare('SELECT teacher_id FROM teacher_readiness WHERE ready=1').all();
+    const leases = Object.fromEntries(results.map(({ teacher_id }) => [teacher_id, Date.now() + READINESS_HEARTBEAT_TIMEOUT]));
+    await this.savePresence(leases);
+    return leases;
+  }
+  async savePresence(leases) {
+    const deadlines = Object.values(leases);
+    if (deadlines.length) await this.state.storage.setAlarm(Math.min(...deadlines));
+    else await this.state.storage.deleteAlarm();
+    await this.state.storage.put(READINESS_PRESENCE_KEY, leases);
+  }
+  async alarm() {
+    return this.withPresence(async () => {
+      const leases = await this.loadPresence();
+      const now = Date.now();
+      for (const [id, deadline] of Object.entries(leases)) {
+        if (deadline > now) continue;
+        const sockets = this.teacherSockets(Number(id));
+        const lastSeen = Math.max(0, ...sockets.map((ws) => ws.deserializeAttachment()?.lastSeen || 0));
+        const liveUntil = lastSeen + READINESS_HEARTBEAT_TIMEOUT;
+        if (liveUntil > now) {
+          leases[id] = liveUntil;
+          continue;
+        }
+        try {
+          const result = await changeTeacherReadiness(this.env, Number(id), false, { automatic: true });
+          this.deliverReadiness(result);
+          delete leases[id];
+        } catch (error) {
+          // Keep trying even if D1 remains unavailable beyond the built-in retry budget.
+          leases[id] = now + 30_000;
+          console.error('Automatic checkout failed', error.message);
+        }
+      }
+      await this.savePresence(leases);
+    });
+  }
   webSocketMessage(ws, message) {
     // Lightweight heartbeat so clients can keep the connection warm.
     if (message === 'ping') {
       try {
+        if (this.teacherSocketId(ws)) {
+          const previous = ws.deserializeAttachment();
+          const now = Date.now();
+          if (previous?.lastSeen && now - previous.lastSeen >= READINESS_HEARTBEAT_TIMEOUT) {
+            // Discard a stale socket so a late ping cannot renew expired presence.
+            ws.serializeAttachment({ ...previous, closed: true });
+            ws.close(4002, 'Heartbeat expired');
+            return;
+          }
+          ws.serializeAttachment({ lastSeen: now });
+        }
         ws.send('pong');
       } catch (e) {}
     }
   }
-  webSocketClose(ws) {
+  async webSocketClose(ws, code, reason, wasClean) {
+    const teacherId = this.teacherSocketId(ws);
+    const attachment = teacherId ? ws.deserializeAttachment() : null;
+    if (teacherId && !attachment?.closed) ws.serializeAttachment({ ...attachment, closed: true });
     try {
       ws.close();
     } catch (e) {}
+    if (teacherId && !attachment?.closed) await this.withPresence(async () => {
+      const leases = await this.loadPresence();
+      if (leases[teacherId] && !this.teacherSockets(teacherId, ws).length) {
+        const now = Date.now();
+        const cleanClose = wasClean || code === 1000 || code === 1001;
+        leases[teacherId] = cleanClose ? now + READINESS_DISCONNECT_GRACE
+          : Math.max(now, (attachment?.lastSeen || now) + READINESS_HEARTBEAT_TIMEOUT);
+        await this.savePresence(leases);
+      }
+    });
   }
   webSocketError(ws) {
-    try {
-      ws.close();
-    } catch (e) {}
+    return this.webSocketClose(ws, 1006);
   }
 }
 
@@ -243,42 +368,45 @@ async function teacherReadiness(request, env, auth) {
   const body = await request.json().catch(() => null);
   if (typeof body?.ready !== 'boolean') return err('Choose Ready or Not ready.');
   if (body.teacher_id != null && Number(body.teacher_id) !== auth.id) return forbidden();
+  if (!env.NOTIF_HUB) return err('Teacher readiness is temporarily unavailable.', 503);
+  const hub = env.NOTIF_HUB.get(env.NOTIF_HUB.idFromName('global'));
+  return hub.fetch('https://do/webhooks/teacher-readiness', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ teacherId: auth.id, ready: body.ready }),
+  });
+}
 
+async function changeTeacherReadiness(env, teacherId, ready, { automatic = false } = {}) {
   await ensureNotificationsSchema(env);
   const changedAt = new Date().toISOString();
   const changeId = crypto.randomUUID();
+  const changeStatement = automatic ? env.DB.prepare(`
+    UPDATE teacher_readiness SET ready=0, changed_at=?, change_id=?
+    WHERE teacher_id=? AND ready=1 AND EXISTS (
+      SELECT 1 FROM teachers WHERE id=? AND status='Active'
+    ) RETURNING teacher_id`).bind(changedAt, changeId, teacherId, teacherId) : env.DB.prepare(`
+    INSERT INTO teacher_readiness (teacher_id, ready, changed_at, change_id)
+    SELECT id, ?, ?, ? FROM teachers WHERE id=? AND status='Active'
+    ON CONFLICT(teacher_id) DO UPDATE SET ready=excluded.ready,
+      changed_at=excluded.changed_at, change_id=excluded.change_id
+    WHERE teacher_readiness.ready<>excluded.ready
+    RETURNING teacher_id`).bind(ready ? 1 : 0, changedAt, changeId, teacherId);
   // The unique change ID ties the notification insert to this transition.
   // Two tabs checking in together produce just one set of admin notifications.
   const [change, notices, current] = await env.DB.batch([
-    env.DB.prepare(`
-      INSERT INTO teacher_readiness (teacher_id, ready, changed_at, change_id)
-      SELECT id, ?, ?, ? FROM teachers WHERE id=? AND status='Active'
-      ON CONFLICT(teacher_id) DO UPDATE SET ready=excluded.ready,
-        changed_at=excluded.changed_at, change_id=excluded.change_id
-      WHERE teacher_readiness.ready<>excluded.ready
-      RETURNING teacher_id`).bind(body.ready ? 1 : 0, changedAt, changeId, auth.id),
+    changeStatement,
     env.DB.prepare(`
       INSERT INTO notifications (message, teacher_id, admin_id)
-      SELECT t.fullname || CASE WHEN r.ready=1 THEN ' is Ready · ' ELSE ' is Not ready · ' END || ?, 0, a.id
+      SELECT t.fullname || ? || ?, 0, a.id
         FROM teacher_readiness r JOIN teachers t ON t.id=r.teacher_id CROSS JOIN admins a
        WHERE r.teacher_id=? AND r.change_id=? AND a.status='Active'
-      RETURNING id, admin_id, message`).bind(phDateTimeLabel(changedAt) + ' PHT', auth.id, changeId),
-    readinessQuery(env, auth),
+      RETURNING id, admin_id, message`).bind(
+        automatic ? ' is automatically Not ready (connection lost) · ' : ready ? ' is Ready · ' : ' is Not ready · ',
+        phDateTimeLabel(changedAt) + ' PHT', teacherId, changeId),
+    readinessQuery(env, { role: 'teacher', id: teacherId }),
   ]);
-  const row = current.results[0];
-  if (!row) return forbidden();
-  if (change.results.length && env.NOTIF_HUB) {
-    // D1 has already committed. A disconnected hub must not undo a check-in.
-    try {
-      const hub = env.NOTIF_HUB.get(env.NOTIF_HUB.idFromName('global'));
-      await hub.fetch('https://do/webhooks/teacher-readiness', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ row, notices: notices.results }),
-      });
-    } catch (e) { console.error('Teacher readiness webhook failed', e.message); }
-  }
-  return json(row);
+  return { row: current.results[0], notices: notices.results, changed: change.results.length > 0 };
 }
 
 // ── ADMIN PERMISSIONS ────────────────────────────────────────────────────────
