@@ -1661,6 +1661,7 @@ textarea.form-control {
 }
 .report-required { color: var(--red); }
 .report-image-group { margin-top: 16px; }
+.report-image-view .upload-thumb-wrap, .report-image-view .upload-thumb { width: 100px; height: 100px; }
 .report-image-group h4 { color: var(--text2); font-size: 13px; font-weight: 700; }
 .report-image-group .upload-preview { margin-top: 0; gap: 14px; padding: 10px 8px 4px 0; }
 .report-image-open { display: block; border: 0; border-radius: 8px; background: none; }

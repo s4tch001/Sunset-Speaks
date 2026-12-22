@@ -7,7 +7,7 @@ export default function ReportImagePreview({ entries, onImageClick, onRemove, on
     const matches = entries.map((entry, index) => ({ ...entry, index })).filter((item) => item.group === group);
     if (!matches.length) return null;
     return (
-      <section key={group} className="report-image-group">
+      <section key={group} className={'report-image-group' + (onRemove ? '' : ' report-image-view')}>
         {!only && <h4>{label}</h4>}
         <div className={'upload-preview' + (only ? ' image-upload-preview' : '')}>
           {matches.map(({ url, index }, i) => {

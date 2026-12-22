@@ -1,5 +1,7 @@
 import { sanitizeReportHtml } from '../../lib/format.js';
 import { getReportAbsentLabel, getTrackerRemarks, formatSubmittedAt } from '../../lib/reportHelpers.js';
+import { reportImageEntries } from '../../lib/reportImages.js';
+import ReportImagePreview from './ReportImagePreview.jsx';
 
 const labelStyle = {
   fontSize: 11,
@@ -110,20 +112,7 @@ export default function ClassReportContent({ schedule: s, report: r, teacherName
           <span style={{ color: 'var(--text3)' }}>No report text.</span>
         </div>
       )}
-      {r.images && r.images.length > 0 && (
-        <div className="upload-preview" style={{ marginTop: 16 }}>
-          {r.images.map((img, i) => (
-            <img
-              key={i}
-              className="upload-thumb"
-              src={img}
-              style={{ width: 100, height: 100, cursor: 'pointer' }}
-              onClick={() => onImageClick(img)}
-              alt=""
-            />
-          ))}
-        </div>
-      )}
+      <ReportImagePreview entries={reportImageEntries(r)} onImageClick={onImageClick} />
     </>
   );
 }
