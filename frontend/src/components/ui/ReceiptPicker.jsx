@@ -7,10 +7,12 @@ import { normalizeStudentId } from '../../lib/studentIdentity.js';
 //   mode 'new'  (Class Package): auto-generate a fresh no. + "Generate New No."
 //   mode 'pick' (Manual / Monthly Fee): quick-pick chips of the student's own
 //                receipts + "New Receipt".
-export default function ReceiptPicker({ studentId, value, onChange, mode = 'pick' }) {
+export default function ReceiptPicker({ studentId, value, onChange, mode = 'pick', onTransactions }) {
   const toast = useToast();
   const [receipts, setReceipts] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
   const sid = normalizeStudentId(studentId);
 
   useEffect(() => {
@@ -29,18 +31,20 @@ export default function ReceiptPicker({ studentId, value, onChange, mode = 'pick
       return;
     }
     setLoading(true);
-    (async () => {
-      const list = await getStudentReceipts(sid);
-      if (alive) {
-        setReceipts(list);
-        setLoading(false);
-      }
-    })();
+    setFailed(false);
+    getStudentReceipts(sid)
+      .then(({ numbers, transactions }) => {
+        if (!alive) return;
+        setReceipts(numbers);
+        onTransactions?.(transactions);
+      })
+      .catch(() => { if (alive) setFailed(true); })
+      .finally(() => { if (alive) setLoading(false); });
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sid, mode]);
+  }, [sid, mode, retry, onTransactions]);
 
   const generateNew = async () => {
     const next = await getNextReceiptNo();
@@ -75,6 +79,11 @@ export default function ReceiptPicker({ studentId, value, onChange, mode = 'pick
           </>
         ) : loading ? (
           <span className="receipt-picker-hint">Loading…</span>
+        ) : failed ? (
+          <>
+            <span className="receipt-picker-hint">Unable to load receipts.</span>
+            <button type="button" className="btn btn-sm btn-secondary" onClick={() => setRetry((n) => n + 1)}>Retry</button>
+          </>
         ) : (
           <>
             <div className="receipt-chip-row">

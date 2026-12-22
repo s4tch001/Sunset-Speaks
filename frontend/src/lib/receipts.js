@@ -27,21 +27,13 @@ export async function getNextReceiptNo() {
   }
 }
 
-// Unique receipt numbers a student already has, newest first.
+// Keep the ledger behind the picker so a manual adjustment can show the
+// same balance as the receipt card without a second request.
 export async function getStudentReceipts(studentId) {
-  try {
-    const txns = await apiFetch('/class-transactions?student_id=' + studentId);
-    if (!Array.isArray(txns)) return [];
-    txns.sort((a, b) => b.id - a.id);
-    const seen = [];
-    for (const t of txns) {
-      const r = (t.receipt_no || '').trim();
-      if (r && !seen.includes(r)) seen.push(r);
-    }
-    return seen;
-  } catch (e) {
-    return [];
-  }
+  const transactions = await apiFetch('/class-transactions?student_id=' + studentId);
+  const numbers = new Set(transactions.slice().sort((a, b) => b.id - a.id)
+    .map((t) => (t.receipt_no || '').trim()).filter(Boolean));
+  return { transactions, numbers: [...numbers] };
 }
 
 // The receipt a bonus/transfer credit should attach to: the latest receipt that

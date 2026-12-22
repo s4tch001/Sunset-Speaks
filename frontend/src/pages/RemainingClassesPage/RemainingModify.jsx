@@ -5,6 +5,7 @@ import { useToast } from '../../context/ToastProvider.jsx';
 import StudentField from '../../components/ui/StudentField.jsx';
 import MultiStudentField from '../../components/ui/MultiStudentField.jsx';
 import ReceiptPicker from '../../components/ui/ReceiptPicker.jsx';
+import { buildCardModel } from '../../lib/receiptCard.js';
 import { useReceiptModal } from './ReceiptModalContext.jsx';
 import {
   isValidReceiptNo,
@@ -97,6 +98,10 @@ export default function RemainingModify() {
   const [type, setType] = useState('');
   const [f, setF] = useState(EMPTY);
   const [busy, setBusy] = useState(false);
+  const [manualTransactions, setManualTransactions] = useState(null);
+  const manualReceipt = type === 'manual' && f.studentId && f.receipt.trim() && manualTransactions
+    ? buildCardModel(manualTransactions, f.receipt, f.student, data.teachers)
+    : null;
   // The student's active monthly fee (if any) while the Monthly Fee form is open.
   // When set, the form records a recurring payment instead of a new enrollment.
   const [activeMf, setActiveMf] = useState(null);
@@ -140,6 +145,7 @@ export default function RemainingModify() {
   };
 
   const onTypeChange = (val) => {
+    setManualTransactions(null);
     setType(val);
     // Default any date field to today (legacy toggleRemainingForm).
     setF({ ...EMPTY, direction: 'add', date: today() });
@@ -429,11 +435,21 @@ export default function RemainingModify() {
           <FormHead {...FORM_HEADS.manual} />
           <div className="form-group">
             <label>Student</label>
-            <StudentField value={f.student} onChange={(name, id) => setF((prev) => ({ ...prev, student: name, studentId: id }))} students={students} />
+            <StudentField value={f.student} students={students} onChange={(name, id) => {
+              if (id !== f.studentId) setManualTransactions(null);
+              setF((prev) => ({ ...prev, student: name, studentId: id, receipt: id === prev.studentId ? prev.receipt : '' }));
+            }} />
           </div>
           <div className="form-group">
             <label>Receipt No.</label>
-            <ReceiptPicker studentId={f.studentId} value={f.receipt} onChange={(v) => set('receipt', v)} mode="pick" />
+            <ReceiptPicker key={f.studentId} studentId={f.studentId} value={f.receipt} onChange={(v) => set('receipt', v)}
+              onTransactions={setManualTransactions} mode="pick" />
+            {manualReceipt && !manualReceipt.notFound && (
+              <div className="manual-receipt-balance" role="status">
+                <span>Remaining classes: <strong>{manualReceipt.remainingDisplay}</strong></span>
+                <span>Available to deduct: <strong>{manualReceipt.available}</strong></span>
+              </div>
+            )}
           </div>
           <div className="form-row">
             <div className="form-group">
